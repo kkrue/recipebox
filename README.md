@@ -147,3 +147,7 @@ assets/fonts/    Liberation fonts embedded in exported PDFs (SIL Open Font Licen
 ## Status
 
 A personal project, working well for its author, along with its optional web viewer.
+
+## License
+
+MIT. See [LICENSE](LICENSE).
