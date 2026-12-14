@@ -1,0 +1,160 @@
+# Recipe Box Help
+
+Recipe Box keeps your recipes in one tidy, searchable place without making you type them in. Drop in a Word file, a PDF, a web address, a photo of a recipe card or a scanned cookbook page, and it turns each one into the same clean recipe card: a title, a short description, a facts bar (oven, time, servings), the ingredients, numbered steps and notes.
+
+The idea is simple: **Recipe Box does the work, and you fix what it gets wrong.** It makes its best guess at everything (the title, the category, which photo goes with which step) and never stops to ask. When a guess is off, one or two clicks put it right.
+
+## Adding recipes
+
+There are five ways in. Use whichever is handiest:
+
+- **Drop files** anywhere on the window. Word (.doc and .docx), PDF, RTF, plain text, web pages saved as HTML, OpenDocument, and photos (JPEG, PNG, WebP) all work. Drop as many as you like at once.
+- **Add Files…** opens a file picker, for the same kinds of files.
+- **Paste a web address** in the box at the top and click **Add URL**. Recipe Box reads the recipe from the page and brings in its photo. With a web address copied, you can also just press Command-V (Ctrl-V on Windows) anywhere in the window. Right-clicking the box (or any text box in Recipe Box) gives Cut, Copy, Paste and Select All.
+- **Paste Recipe…** opens a box where you can paste recipe text copied from anywhere: an email, a web page, a document.
+- **New Recipe** is for typing one in yourself (see below).
+
+Adding is instant. Each new recipe shows **Processing…** while it's being read, and you can keep adding more or browse in the meantime.
+
+**Typing in a recipe.** **New Recipe** opens a short form:
+
+- **Title.**
+- **Details:** anything you want in the tan box under the title, written any way you like: oven temperature, times, how much it makes. It's always kept there. The AI also adds any it finds in the recipe, so this can be left empty.
+- **Photos:** add them with **+ Add Photos…**, drop pictures on the form, or copy a picture and click **Paste Photo**. The first one is the main photo.
+- **Ingredients:** one per line. A line starting with **#** is a group heading, such as *# Frosting*.
+- **Instructions:** one step per line. Numbers are added for you, and numbers you typed yourself are fine too.
+- **Step photos:** put the cursor at the end of a step and add a photo with **+ Step Photo…** or **Paste Step Photo**, or right-click in the instructions and choose **Paste**. A marker like **[Photo 1]** appears where it goes, and the photo shows under that step. You can move a marker to another step, or remove a photo with its ×.
+- **Notes.**
+
+**Save** adds the recipe straight away, as you typed it. If an AI is set up, it then reads the recipe the same way it reads a dropped document and tidies it up: it fills in the tan box, a category, cuisine and description, and the usual step layout. Everything you put under Details stays in the tan box, step photos stay with their steps, and if you start editing the recipe before the AI finishes, your edits are kept.
+
+**Possible duplicates.** If something you add looks like a recipe you already have (the same file, the same web address, or nearly the same text), Recipe Box asks before adding it. Choose **Add Anyway** or **Don't Add**. If a duplicate only shows up once the recipe has been read, the recipe gets a note saying which one it might duplicate, and you can delete either one.
+
+**Sites that won't let Recipe Box in.** Some recipe sites only allow web browsers and turn Recipe Box away (the recipe then shows **Failed** with a "403" message). For those, open the page in your browser, find the site's **Print** button (nearly every recipe site has one, and it gives a clean page without the ads), then either save it as a PDF and drop that in, or copy the text and use **Paste Recipe…**. A PDF printed from a browser keeps the dish's photo, and Recipe Box reads the web address from its footer and uses it as the source.
+
+## What the AI does
+
+Recipe Box uses an AI model to read each recipe the way a person would. It:
+
+- **Organizes the text** into the standard card: it finds the title, writes a one-line description, pulls out facts like oven temperature, time and servings, groups the ingredients ("For the sauce", "For the topping") and numbers the steps. It keeps the author's tips as notes, and it doesn't invent steps or amounts that aren't there.
+- **Files it** under a category (Breads, Main Dishes, Desserts…) and a cuisine (Italian, Greek, Mexican…), and adds search words.
+- **Reads photos and scans.** For a photo of a recipe card or a scanned cookbook page, it reads the printed or handwritten text.
+- **Places step-by-step photos.** On a scanned cookbook page, Recipe Box finds the photos itself, cuts them out, and has the AI read the text printed beside each one, which tells it which step the photo belongs to. Each photo then appears under its step.
+
+**No AI? Recipes still go in.** Without an AI, Recipe Box uses a simpler built-in organizer. It works well on neatly laid-out recipes and roughly on messy ones, and those recipes carry a note saying so. Once an AI is set up, open the recipe and click **Re-run AI** to have it done properly. (Photos and scans need an AI to be read at all.)
+
+**The AI can misread.** Scanned pages especially can come back with a wrong number ("4 eggplants" for "2", "¼ teaspoon" for "1"). Give new recipes a quick look, and use **Edit** to fix anything.
+
+## Setting up the AI
+
+Open **Settings** (top right) and look at the **AI** section. Choose one of four:
+
+### Ollama on this computer
+
+Free, private, and nothing leaves your computer. You need Ollama installed and a model that can read text; a model that can also see images lets it read photos and scans.
+
+- Leave the **Ollama address** as it is unless Ollama runs on another computer.
+- Pick the **Recipe model** (for text) and **Photo model** (for pictures). They can be the same model.
+- If Ollama has no suitable model, Settings offers to download one.
+
+A local model is only as good as your computer is fast: a larger model reads better but takes longer per recipe. Pick one that fits comfortably in your computer's memory. Models that "think" before answering (such as Qwen) are told to skip that step, since it only slows down reading a recipe.
+
+### Another AI server
+
+For people who run models in LM Studio, llama.cpp (llama-server), mlx-lm or a similar program instead of Ollama. Any server with the OpenAI-style API works, on this computer or another one.
+
+- Enter the **Server address**. The usual ones are `http://localhost:1234/v1` for LM Studio and `http://localhost:8080/v1` for llama.cpp and mlx-lm. Click **Apply**.
+- Most local servers need no **API key**; enter one only if yours asks for it.
+- Pick the **Model** from the list the server offers. To read photos and scans, choose a model that can see images.
+
+### Google Gemini or Anthropic Claude
+
+Online services for computers without Ollama, or when you want sharper reading of hard scans and handwriting. You need an **API key**, a password-like code from the provider:
+
+- **Google Gemini:** get a key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey). Google offers a free tier with usage limits; it can be slow or busy at times, and Google may use what's sent on the free tier to improve its products. Linking a billing account removes those limits.
+- **Anthropic Claude:** get a key in the [Claude Console](https://platform.claude.com/) under API keys, and add some credit to the account.
+
+Then, in **Settings → AI**:
+
+1. Choose **Google Gemini** or **Anthropic Claude**.
+2. Paste your key and click **Save Key**. Recipe Box checks it right away and shows **Connected**, or says what's wrong.
+3. A model is picked for you (a fast, inexpensive one); you can choose another from the **Model** list.
+
+**What it costs.** Very little. A typical recipe costs around a penny or less; a photo or scan costs about twice that, since it's read and then organized. A hundred recipes typically cost about a dollar or less. Both providers show your usage and let you set a spending limit on their websites.
+
+**If the service is busy,** Recipe Box waits and tries again on its own a few times before giving up. If it still can't get through, the recipe goes in with the built-in organizer and a note, and you can use **Re-run AI** later.
+
+**Your key stays private.** It's kept in your computer's own password store (the Keychain on a Mac, Credential Manager on Windows, the keyring on Linux), for your login only. It is never put in the recipe database or in recipe files you share. On a Mac, you may be asked once whether Recipe Box may use the key; choose **Always Allow**.
+
+## Browsing and searching
+
+- **Search** (top left) looks through titles, ingredients, steps, notes and search words.
+- **Category** and **Cuisine** in the sidebar narrow the list. Only categories that have recipes are shown.
+- Switch between **Grid** (cards with photos) and **List** (title, category and ingredient names) at the top right of the recipe list. In List view, drag the dividers between the column headings to resize the columns; double-click a divider to reset it.
+
+## The recipe page
+
+- **Units** switches a recipe between **As written**, **Metric** and **US**. Weights, liquids, oven temperatures and pan sizes are converted; dry ingredients measured by volume (a cup of flour) are left alone, since converting them is guesswork. The choice is remembered for each recipe. Settings has the default for recipes you haven't set.
+- **Edit** changes anything: title, description, facts, ingredients, steps, notes, category, cuisine, source and search words.
+- **Category** and **Cuisine** at the bottom of the recipe are menus: click one to change it.
+- **Add to Group** puts the recipe in a group (see below).
+- **Print** shows the print dialog for the recipe card. **With Photos** includes the main photo and the step-by-step photos; **Without Photos** saves ink. On Windows, the card goes to your PDF program's Print command, or opens in it to print from there.
+- **Export PDF** saves the same recipe card as a PDF file. **With Photos** includes the main photo and the step-by-step photos; **Without Photos** saves ink.
+- **Re-run AI** reads the recipe again (from the text it kept, or the web page). Photos and your source note are kept.
+- The **trash can** in the corner of the card deletes the recipe, after asking.
+- **Source** (shown at the bottom) is where the recipe came from: the web address, or "User-entered". You can change it in Edit, to "Mom's card box" for instance. It's never printed.
+
+### Photos
+
+- **+ Add Photos…** adds pictures of your own. You can also drop pictures onto the window while a recipe is open; Recipe Box asks whether they're photos of that recipe or new recipes to read. Click a photo to see it full size; use the arrow keys to move between photos.
+- In the full-size view, **Use as Main Photo** picks the photo shown on the card and the PDF, and **Remove Photo** deletes it.
+- **Step-by-step photos** appear under their steps. If one landed on the wrong step, click it and choose the right one from the **Step** menu, or **None** to make it an ordinary photo. You can also give any of your own photos a step the same way. Right-clicking a step photo offers the same choices.
+
+## Groups and the shopping list
+
+**Groups** collect recipes for a meal, a holiday or a week's cooking. Click **+ New** under Groups in the sidebar, then add recipes with **Add to Group** on a recipe, by right-clicking a recipe in the list, or by dragging a recipe onto the group's name. A group shows its **Ingredient list**: every ingredient once, sorted, with the recipes that use it and the total amount, in Metric or US. **Print**, **Copy List** and **Export PDF** take it elsewhere.
+
+The **Shopping list** is a single list for your next trip to the store. Right-click any ingredient, in a recipe or in a group's ingredient list, and choose **Add to the shopping list** (or **Add another** if it's already there; amounts are added together where they can be). On the shopping list you can change amounts, remove items with ×, **Clear List**, and **Print** it with checkboxes.
+
+## Sharing recipes with someone else
+
+Recipe files let you move recipes between computers, for example to help someone whose computer has no AI:
+
+1. On their computer: **Settings → Recipe files → Export All Recipes…** saves `recipebox.export`. Send it to the person with the AI.
+2. On the computer with the AI: **Process Recipes for Someone…** opens that file, reads every recipe that needs the AI (including photos of recipe cards), and saves `recipebox.import`.
+3. Back on their computer: **Import Recipes…** opens `recipebox.import`. Their recipes are updated in place, and anything they changed in the meantime is kept.
+
+**Import Recipes…** also simply copies recipes from one Recipe Box to another, and **Export All Recipes…** makes a handy backup.
+
+## Reading recipes on other devices (optional)
+
+Recipe Box is complete on its own: everything is kept in a file on this computer, and that's all most people need.
+
+If you'd like your recipes on a phone, a kitchen tablet or another computer, there's an optional web viewer. Recipe Box keeps its recipes in a PostgreSQL database on a server at home, such as a Raspberry Pi, and the viewer shows them in any web browser. You can search, filter and switch between Metric and US. Recipes show their photos and step photos. You can tap ingredients and steps to check them off, the screen can be kept on while you cook, and groups and the shopping list come along too. The viewer is read-only, so recipes are still added and edited here.
+
+Setting it up means installing a database and a web server, and is meant for people comfortable doing that. The steps, and a setup script for Debian, Ubuntu and Raspberry Pi OS, are in `web/README.md` in the Recipe Box project on GitHub. Your server setup is yours to look after and troubleshoot, because no guide can cover every combination of system, database and web server.
+
+Once the server is ready, connect Recipe Box under **Settings → Recipe database** (see below).
+
+## Settings
+
+- **AI:** described above.
+- **Measurements:** the default units for recipes you haven't set (As written, Metric or US).
+- **Recipe database:** where recipes are kept. The standard choice is a file on this computer. Recipe Box can also use a PostgreSQL or MySQL server, so other computers can share the same recipes, and so the optional web viewer can show them (the viewer needs PostgreSQL). Choose the server type and fill in its details. The eye button shows the password as you type. **Test Connection** checks the server. Tick **Copy my recipes to it** to bring your recipes along, then **Switch to This Database** moves over and restarts Recipe Box. The server password is kept in the system password store, like API keys.
+- **Recipe files:** export, import and processing for someone else, described above.
+- **Settings file:** for moving to a new computer. **Export Settings…** saves your settings (the AI and its model, the database, measurements) to a file. On the new computer, **Import Settings…** reads it. Everything takes effect at once except the database: it's filled in under Recipe database, so you add its password if it has one and click **Switch to This Database**. API keys and passwords are never put in the file, so enter your API key again too.
+
+To keep a copy of your recipes safe off the computer, you can also put the database file itself in a synced folder, such as Google Drive or OneDrive. Choose **This computer (SQLite file)**, click **Choose…**, pick a place in the synced folder, tick **Copy my recipes to it** and click **Switch**. With Google Drive on Windows, use its **Mirror files** setting rather than **Stream files**, so the database is a real file on the computer.
+
+## Updates
+
+When a new version of Recipe Box is out, it asks once when you open it: **Update Now** or **Not Now**. Update Now downloads it, checks that the download is genuine and complete, and restarts Recipe Box in the new version. Your recipes and settings stay as they are. Not Now asks again the next day.
+
+## Troubleshooting
+
+- **Windows says "Windows protected your PC" when installing.** Recipe Box isn't signed with a paid Microsoft certificate, so Windows warns about it the first time. Click **More info**, then **Run anyway**.
+
+- **"AI: no text model" or "No AI".** Recipe Box can't reach a usable model. For Ollama, check that Ollama is running and that it can see its models (if they live on an external drive, the drive must be connected). For another AI server, check that it's running with a model loaded, and that the address in Settings is right. For Gemini or Claude, open Settings to see the message, and check the key and your internet connection.
+- **A recipe says it used the basic parser.** It went in while no AI was available. Fix the AI, then click **Re-run AI**.
+- **Failed.** Open the recipe to see why. Web sites that block Recipe Box can be added with their Print page instead (see "Adding recipes").
+- **The AI misread something.** Use **Edit**. For badly read scans, try a clearer scan, or a cloud AI, which reads hard pages better.

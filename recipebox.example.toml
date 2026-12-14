@@ -1,0 +1,10 @@
+# Recipe Box settings. Copy to recipebox.toml in
+# ~/Library/Application Support/Recipe Box/ and edit. Every line is optional.
+
+# Default: a local SQLite file in the folder above.
+# database_url = "postgres://user:password@nas/recipes"
+# database_url = "mysql://user:password@server:3306/recipes"
+
+ollama_url = "http://localhost:11434"
+model = "gemma3:12b"
+vision_model = "gemma3:12b"

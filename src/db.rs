@@ -1,0 +1,1099 @@
+//! Storage. Uses sqlx's "Any" driver so the same code talks to SQLite (default,
+//! a local file), PostgreSQL, or MySQL/MariaDB, chosen by the URL in the
+//! config. Photos and original files are stored as BLOBs so a server database
+//! holds everything a viewer on another machine needs.
+//!
+//! SQL is written with `?` placeholders; for PostgreSQL they're rewritten to
+//! `$1, $2, ...` by `q()`.
+
+use anyhow::{bail, Result};
+use sqlx::any::{install_default_drivers, AnyPoolOptions, AnyQueryResult, AnyRow};
+use sqlx::{AnyPool, Row};
+
+use crate::model::*;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Kind {
+    Sqlite,
+    MySql,
+    Postgres,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Sqlite => "SQLite",
+            Kind::MySql => "MySQL",
+            Kind::Postgres => "PostgreSQL",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Db {
+    pub pool: AnyPool,
+    pub kind: Kind,
+}
+
+/// Something waiting in the import queue.
+/// Fingerprint of a file's contents (hex SHA-256).
+pub fn file_hash(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One recipe as the duplicate check sees it.
+#[derive(Clone, Debug, Default)]
+pub struct Identity {
+    pub id: i64,
+    pub title: String,
+    pub source_url: String,
+    /// SHA-256 of the file it came from (kept after the file itself is dropped).
+    pub hash: String,
+    /// The text pulled from the document.
+    pub text: String,
+}
+
+pub struct QueuedItem {
+    pub id: i64,
+    pub origin: String, // "upload" | "web" | "text"
+    pub source_url: String,
+    pub original_name: String,
+    pub original: Option<Vec<u8>>,
+    pub raw_text: String,
+}
+
+fn now() -> String {
+    chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+fn s(row: &AnyRow, col: &str) -> String {
+    // MySQL TEXT columns arrive as bytes through the Any driver; accept both.
+    match row.try_get::<Option<String>, _>(col) {
+        Ok(v) => v.unwrap_or_default(),
+        Err(_) => row
+            .try_get::<Option<Vec<u8>>, _>(col)
+            .ok()
+            .flatten()
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_default(),
+    }
+}
+
+fn i(row: &AnyRow, col: &str) -> i64 {
+    row.try_get::<Option<i64>, _>(col)
+        .ok()
+        .flatten()
+        .or_else(|| row.try_get::<Option<i32>, _>(col).ok().flatten().map(i64::from))
+        .unwrap_or_default()
+}
+
+/// Site address for display: "https://www.allrecipes.com/x" -> "allrecipes.com"
+pub fn domain_of(url: &str) -> String {
+    reqwest::Url::parse(url)
+        .ok()
+        .and_then(|u| u.host_str().map(|h| h.trim_start_matches("www.").to_string()))
+        .unwrap_or_default()
+}
+
+pub const USER_ENTERED: &str = "User-entered";
+
+impl Db {
+    pub async fn connect(url: &str) -> Result<Self> {
+        install_default_drivers();
+        let (kind, url) = if url.starts_with("sqlite:") {
+            let u = if url.contains("mode=") {
+                url.to_string()
+            } else if url.contains('?') {
+                format!("{url}&mode=rwc")
+            } else {
+                format!("{url}?mode=rwc")
+            };
+            (Kind::Sqlite, u)
+        } else if url.starts_with("mysql:") || url.starts_with("mariadb:") {
+            (Kind::MySql, url.replacen("mariadb:", "mysql:", 1))
+        } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
+            (Kind::Postgres, url.to_string())
+        } else {
+            bail!("database_url must start with sqlite:, postgres:, or mysql: (got {url})");
+        };
+        let pool = AnyPoolOptions::new()
+            .max_connections(5)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect(&url)
+            .await?;
+        let db = Db { pool, kind };
+        db.migrate().await?;
+        db.drop_processed_originals().await?;
+        Ok(db)
+    }
+
+    /// Rewrite `?` placeholders for PostgreSQL.
+    fn q(&self, sql: &str) -> String {
+        if self.kind != Kind::Postgres {
+            return sql.to_string();
+        }
+        let mut out = String::with_capacity(sql.len() + 16);
+        let mut n = 0;
+        for c in sql.chars() {
+            if c == '?' {
+                n += 1;
+                out.push('$');
+                out.push_str(&n.to_string());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    async fn exec(&self, sql: &str) -> Result<AnyQueryResult> {
+        Ok(sqlx::query(&self.q(sql)).execute(&self.pool).await?)
+    }
+
+    async fn migrate(&self) -> Result<()> {
+        let stmts: Vec<&str> = match self.kind {
+            Kind::Sqlite => vec![
+                "CREATE TABLE IF NOT EXISTS recipes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    title TEXT NOT NULL, description TEXT NOT NULL, category TEXT NOT NULL,
+                    cuisine TEXT NOT NULL, tags TEXT NOT NULL, source TEXT NOT NULL,
+                    source_url TEXT NOT NULL, facts TEXT NOT NULL, ingredients TEXT NOT NULL,
+                    instructions TEXT NOT NULL, notes TEXT NOT NULL, raw_text TEXT NOT NULL,
+                    original_name TEXT NOT NULL, original_mime TEXT NOT NULL, original_blob BLOB,
+                    parsed_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'ready', error TEXT NOT NULL DEFAULT '',
+                    origin TEXT NOT NULL DEFAULT '', uid TEXT NOT NULL DEFAULT '')",
+                "CREATE TABLE IF NOT EXISTS photos (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recipe_id INTEGER NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL,
+                    is_cover INTEGER NOT NULL, created_at TEXT NOT NULL)",
+                "CREATE INDEX IF NOT EXISTS photos_recipe ON photos(recipe_id)",
+                "CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS plans (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                    units TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS plan_recipes (id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    plan_id INTEGER NOT NULL, recipe_id INTEGER NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS shopping (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
+                    item_key TEXT NOT NULL, quantity TEXT NOT NULL, sources TEXT NOT NULL, added_at TEXT NOT NULL)",
+            ],
+            Kind::Postgres => vec![
+                "CREATE TABLE IF NOT EXISTS recipes (
+                    id BIGSERIAL PRIMARY KEY,
+                    title TEXT NOT NULL, description TEXT NOT NULL, category TEXT NOT NULL,
+                    cuisine TEXT NOT NULL, tags TEXT NOT NULL, source TEXT NOT NULL,
+                    source_url TEXT NOT NULL, facts TEXT NOT NULL, ingredients TEXT NOT NULL,
+                    instructions TEXT NOT NULL, notes TEXT NOT NULL, raw_text TEXT NOT NULL,
+                    original_name TEXT NOT NULL, original_mime TEXT NOT NULL, original_blob BYTEA,
+                    parsed_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'ready', error TEXT NOT NULL DEFAULT '',
+                    origin TEXT NOT NULL DEFAULT '', uid TEXT NOT NULL DEFAULT '')",
+                "CREATE TABLE IF NOT EXISTS photos (
+                    id BIGSERIAL PRIMARY KEY,
+                    recipe_id BIGINT NOT NULL, mime TEXT NOT NULL, data BYTEA NOT NULL,
+                    is_cover BIGINT NOT NULL, created_at TEXT NOT NULL)",
+                "CREATE INDEX IF NOT EXISTS photos_recipe ON photos(recipe_id)",
+                "CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS plans (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL,
+                    units TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS plan_recipes (id BIGSERIAL PRIMARY KEY,
+                    plan_id BIGINT NOT NULL, recipe_id BIGINT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS shopping (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL,
+                    item_key TEXT NOT NULL, quantity TEXT NOT NULL, sources TEXT NOT NULL, added_at TEXT NOT NULL)",
+            ],
+            Kind::MySql => vec![
+                "CREATE TABLE IF NOT EXISTS recipes (
+                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                    title VARCHAR(500) NOT NULL, description TEXT NOT NULL,
+                    category VARCHAR(200) NOT NULL, cuisine VARCHAR(200) NOT NULL,
+                    tags TEXT NOT NULL, source TEXT NOT NULL, source_url TEXT NOT NULL,
+                    facts TEXT NOT NULL, ingredients MEDIUMTEXT NOT NULL,
+                    instructions MEDIUMTEXT NOT NULL, notes MEDIUMTEXT NOT NULL,
+                    raw_text MEDIUMTEXT NOT NULL, original_name VARCHAR(500) NOT NULL,
+                    original_mime VARCHAR(200) NOT NULL, original_blob LONGBLOB,
+                    parsed_by VARCHAR(200) NOT NULL,
+                    created_at VARCHAR(40) NOT NULL, updated_at VARCHAR(40) NOT NULL,
+                    status VARCHAR(20) NOT NULL DEFAULT 'ready',
+                    error VARCHAR(2000) NOT NULL DEFAULT '',
+                    origin VARCHAR(20) NOT NULL DEFAULT '',
+                    uid VARCHAR(40) NOT NULL DEFAULT ''
+                 ) CHARACTER SET utf8mb4",
+                "CREATE TABLE IF NOT EXISTS photos (
+                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                    recipe_id BIGINT NOT NULL, mime VARCHAR(100) NOT NULL, data LONGBLOB NOT NULL,
+                    is_cover BIGINT NOT NULL, created_at VARCHAR(40) NOT NULL,
+                    INDEX photos_recipe (recipe_id))",
+                "CREATE TABLE IF NOT EXISTS settings (k VARCHAR(64) PRIMARY KEY, v TEXT NOT NULL) CHARACTER SET utf8mb4",
+                "CREATE TABLE IF NOT EXISTS plans (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(300) NOT NULL,
+                    units VARCHAR(10) NOT NULL DEFAULT '', created_at VARCHAR(40) NOT NULL) CHARACTER SET utf8mb4",
+                "CREATE TABLE IF NOT EXISTS plan_recipes (id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                    plan_id BIGINT NOT NULL, recipe_id BIGINT NOT NULL)",
+                "CREATE TABLE IF NOT EXISTS shopping (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(300) NOT NULL,
+                    item_key VARCHAR(300) NOT NULL, quantity VARCHAR(500) NOT NULL, sources TEXT NOT NULL,
+                    added_at VARCHAR(40) NOT NULL) CHARACTER SET utf8mb4",
+            ],
+        };
+        for st in stmts {
+            self.exec(st).await?;
+        }
+
+        // Upgrade databases made by the first version (no queue columns).
+        if self.exec("SELECT status FROM recipes WHERE 1 = 0").await.is_err() {
+            let (status, error, origin) = match self.kind {
+                Kind::MySql => (
+                    "VARCHAR(20) NOT NULL DEFAULT 'ready'",
+                    "VARCHAR(2000) NOT NULL DEFAULT ''",
+                    "VARCHAR(20) NOT NULL DEFAULT ''",
+                ),
+                _ => ("TEXT NOT NULL DEFAULT 'ready'", "TEXT NOT NULL DEFAULT ''", "TEXT NOT NULL DEFAULT ''"),
+            };
+            self.exec(&format!("ALTER TABLE recipes ADD COLUMN status {status}")).await?;
+            self.exec(&format!("ALTER TABLE recipes ADD COLUMN error {error}")).await?;
+            self.exec(&format!("ALTER TABLE recipes ADD COLUMN origin {origin}")).await?;
+            // Old rows: work out where they came from; the old default source
+            // (file name / "Pasted text") becomes "User-entered".
+            self.exec("UPDATE recipes SET origin = 'web' WHERE source_url <> ''").await?;
+            self.exec("UPDATE recipes SET origin = 'text' WHERE origin = '' AND original_name = 'pasted.txt'").await?;
+            self.exec("UPDATE recipes SET origin = 'upload' WHERE origin = ''").await?;
+            sqlx::query(&self.q(
+                "UPDATE recipes SET source = ? WHERE origin <> 'web' AND (source = original_name OR source = 'Pasted text' OR source = '')",
+            ))
+            .bind(USER_ENTERED)
+            .execute(&self.pool)
+            .await?;
+        }
+        // Version 3: a permanent id per recipe so files can move between databases.
+        if self.exec("SELECT uid FROM recipes WHERE 1 = 0").await.is_err() {
+            let col = if self.kind == Kind::MySql { "VARCHAR(40) NOT NULL DEFAULT ''" } else { "TEXT NOT NULL DEFAULT ''" };
+            self.exec(&format!("ALTER TABLE recipes ADD COLUMN uid {col}")).await?;
+        }
+        // Version 4: per-recipe measurement choice ('' = app default, 'metric', 'us').
+        if self.exec("SELECT units FROM recipes WHERE 1 = 0").await.is_err() {
+            let col = if self.kind == Kind::MySql { "VARCHAR(10) NOT NULL DEFAULT ''" } else { "TEXT NOT NULL DEFAULT ''" };
+            self.exec(&format!("ALTER TABLE recipes ADD COLUMN units {col}")).await?;
+        }
+        // Version 5: fingerprint of the original file, for spotting duplicates
+        // after the file itself has been thrown away.
+        if self.exec("SELECT original_hash FROM recipes WHERE 1 = 0").await.is_err() {
+            let col = if self.kind == Kind::MySql { "VARCHAR(64) NOT NULL DEFAULT ''" } else { "TEXT NOT NULL DEFAULT ''" };
+            self.exec(&format!("ALTER TABLE recipes ADD COLUMN original_hash {col}")).await?;
+        }
+        // Version 6: step-by-step photos (0 = an ordinary photo, not tied to a step).
+        if self.exec("SELECT step FROM photos WHERE 1 = 0").await.is_err() {
+            let col = if self.kind == Kind::Sqlite { "INTEGER NOT NULL DEFAULT 0" } else { "BIGINT NOT NULL DEFAULT 0" };
+            self.exec(&format!("ALTER TABLE photos ADD COLUMN step {col}")).await?;
+        }
+        let missing: Vec<i64> = sqlx::query("SELECT id FROM recipes WHERE uid = ''")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|r| i(r, "id"))
+            .collect();
+        for id in missing {
+            sqlx::query(&self.q("UPDATE recipes SET uid = ? WHERE id = ?"))
+                .bind(uuid::Uuid::new_v4().to_string())
+                .bind(id)
+                .execute(&self.pool)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// Original documents are only needed until a recipe is processed (Re-run AI
+    /// works from the extracted text). Throw away the ones no longer needed and,
+    /// on SQLite, give the space back.
+    pub async fn drop_processed_originals(&self) -> Result<u64> {
+        // Fingerprint any stored original that doesn't have one yet, before it goes.
+        let rows = sqlx::query("SELECT id, original_blob FROM recipes WHERE original_hash = '' AND original_blob IS NOT NULL")
+            .fetch_all(&self.pool)
+            .await?;
+        for r in rows {
+            if let Ok(Some(b)) = r.try_get::<Option<Vec<u8>>, _>("original_blob") {
+                sqlx::query(&self.q("UPDATE recipes SET original_hash=? WHERE id=?")).bind(file_hash(&b)).bind(i(&r, "id")).execute(&self.pool).await?;
+            }
+        }
+        let n = sqlx::query("UPDATE recipes SET original_blob = NULL WHERE status = 'ready' AND raw_text <> '' AND original_blob IS NOT NULL")
+            .execute(&self.pool)
+            .await?
+            .rows_affected();
+        if n > 0 && self.kind == Kind::Sqlite {
+            let _ = self.exec("VACUUM").await;
+        }
+        Ok(n)
+    }
+
+    async fn last_id(&self, res: AnyQueryResult, table: &str) -> Result<i64> {
+        match res.last_insert_id().filter(|&id| id > 0) {
+            Some(id) => Ok(id),
+            None => {
+                let row = sqlx::query(&format!("SELECT MAX(id) AS id FROM {table}")).fetch_one(&self.pool).await?;
+                Ok(i(&row, "id"))
+            }
+        }
+    }
+
+    /// Run an INSERT and return the new row's id on every backend.
+    async fn insert_returning(&self, sql: &str, binds: Vec<Bind>, table: &str) -> Result<i64> {
+        let sql = if self.kind == Kind::Postgres { format!("{sql} RETURNING id") } else { sql.to_string() };
+        let sql = self.q(&sql);
+        let mut query = sqlx::query(&sql);
+        for b in binds {
+            query = match b {
+                Bind::S(v) => query.bind(v),
+                Bind::I(v) => query.bind(v),
+                Bind::B(v) => query.bind(v),
+            };
+        }
+        if self.kind == Kind::Postgres {
+            let row = query.fetch_one(&self.pool).await?;
+            Ok(i(&row, "id"))
+        } else {
+            let res = query.execute(&self.pool).await?;
+            self.last_id(res, table).await
+        }
+    }
+
+    // ---------- import queue ----------
+
+    /// Add an item to the import queue. Returns its recipe id; the row shows
+    /// in the list right away with status "queued".
+    pub async fn enqueue(&self, origin: &str, title: &str, source_url: &str, original_name: &str, original: Option<Vec<u8>>, raw_text: &str) -> Result<i64> {
+        let t = now();
+        let source = if origin == "web" { source_url.to_string() } else { USER_ENTERED.to_string() };
+        let hash = original.as_deref().map(file_hash).unwrap_or_default();
+        self.insert_returning(
+            "INSERT INTO recipes (title, description, category, cuisine, tags, source, source_url,
+               facts, ingredients, instructions, notes, raw_text, original_name, original_mime,
+               original_blob, parsed_by, created_at, updated_at, status, error, origin, uid, original_hash)
+             VALUES (?,'','','','',?,?,'[]','','','',?,?,?,?,'',?,?,'queued','',?,?,?)",
+            vec![
+                Bind::S(title.into()),
+                Bind::S(source),
+                Bind::S(source_url.into()),
+                Bind::S(raw_text.into()),
+                Bind::S(original_name.into()),
+                Bind::S(crate::extract::mime_for(original_name).into()),
+                Bind::B(original),
+                Bind::S(t.clone()),
+                Bind::S(t),
+                Bind::S(origin.into()),
+                Bind::S(uuid::Uuid::new_v4().to_string()),
+                Bind::S(hash),
+            ],
+            "recipes",
+        )
+        .await
+    }
+
+    /// Store a recipe typed in by hand: ready at once, no AI step.
+    pub async fn insert_ready(&self, d: &Draft) -> Result<i64> {
+        let t = now();
+        self.insert_returning(
+            "INSERT INTO recipes (title, description, category, cuisine, tags, source, source_url,
+               facts, ingredients, instructions, notes, raw_text, original_name, original_mime,
+               original_blob, parsed_by, created_at, updated_at, status, error, origin, uid, original_hash)
+             VALUES (?,?,?,?,?,?,'',?,?,?,?,'','','',NULL,'typed in',?,?,'ready','','manual',?,'')",
+            vec![
+                Bind::S(d.title.clone()),
+                Bind::S(d.description.clone()),
+                Bind::S(d.category.clone()),
+                Bind::S(d.cuisine.clone()),
+                Bind::S(join_tags(&d.tags)),
+                Bind::S(USER_ENTERED.into()),
+                Bind::S(serde_json::to_string(&d.facts)?),
+                Bind::S(d.ingredients.clone()),
+                Bind::S(d.instructions.clone()),
+                Bind::S(d.notes.clone()),
+                Bind::S(t.clone()),
+                Bind::S(t),
+                Bind::S(uuid::Uuid::new_v4().to_string()),
+            ],
+            "recipes",
+        )
+        .await
+    }
+
+    pub async fn updated_at(&self, id: i64) -> Result<String> {
+        let row = sqlx::query(&self.q("SELECT updated_at FROM recipes WHERE id = ?")).bind(id).fetch_one(&self.pool).await?;
+        Ok(s(&row, "updated_at"))
+    }
+
+    /// Put the AI's version of a typed-in recipe in place, unless the recipe
+    /// was changed since `since` (its updated_at then). True if replaced.
+    pub async fn replace_if_untouched(&self, id: i64, d: &Draft, parsed_by: &str, since: &str) -> Result<bool> {
+        let r = sqlx::query(&self.q(
+            "UPDATE recipes SET title=?, description=?, category=?, cuisine=?, tags=?, facts=?,
+               ingredients=?, instructions=?, notes=?, parsed_by=?, updated_at=?
+             WHERE id=? AND updated_at=?",
+        ))
+        .bind(&d.title)
+        .bind(&d.description)
+        .bind(&d.category)
+        .bind(&d.cuisine)
+        .bind(join_tags(&d.tags))
+        .bind(serde_json::to_string(&d.facts)?)
+        .bind(&d.ingredients)
+        .bind(&d.instructions)
+        .bind(&d.notes)
+        .bind(parsed_by)
+        .bind(now())
+        .bind(id)
+        .bind(since)
+        .execute(&self.pool)
+        .await?;
+        Ok(r.rows_affected() > 0)
+    }
+
+    /// Claim the oldest queued item (marks it "processing").
+    pub async fn next_queued(&self) -> Result<Option<QueuedItem>> {
+        let Some(row) = sqlx::query(&self.q(
+            "SELECT id, origin, source_url, original_name, original_blob, raw_text FROM recipes
+             WHERE status = 'queued' ORDER BY id LIMIT 1",
+        ))
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let item = QueuedItem {
+            id: i(&row, "id"),
+            origin: s(&row, "origin"),
+            source_url: s(&row, "source_url"),
+            original_name: s(&row, "original_name"),
+            original: row.try_get::<Option<Vec<u8>>, _>("original_blob").ok().flatten(),
+            raw_text: s(&row, "raw_text"),
+        };
+        sqlx::query(&self.q("UPDATE recipes SET status = 'processing', error = '' WHERE id = ?"))
+            .bind(item.id)
+            .execute(&self.pool)
+            .await?;
+        Ok(Some(item))
+    }
+
+    /// Store the processed recipe. Keeps whatever Source the user typed.
+    pub async fn finish(&self, id: i64, d: &Draft, raw_text: &str, parsed_by: &str) -> Result<()> {
+        sqlx::query(&self.q(
+            "UPDATE recipes SET title=?, description=?, category=?, cuisine=?, tags=?, facts=?,
+               ingredients=?, instructions=?, notes=?, raw_text=?, parsed_by=?, updated_at=?,
+               status='ready', error='', original_blob=NULL WHERE id=?",
+        ))
+        .bind(&d.title)
+        .bind(&d.description)
+        .bind(&d.category)
+        .bind(&d.cuisine)
+        .bind(join_tags(&d.tags))
+        .bind(serde_json::to_string(&d.facts)?)
+        .bind(&d.ingredients)
+        .bind(&d.instructions)
+        .bind(&d.notes)
+        .bind(raw_text)
+        .bind(parsed_by)
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn fail(&self, id: i64, error: &str) -> Result<()> {
+        let error: String = error.chars().take(1900).collect();
+        sqlx::query(&self.q("UPDATE recipes SET status='failed', error=? WHERE id=?"))
+            .bind(error)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// What duplicate checks compare against, for every recipe.
+    pub async fn identities(&self) -> Result<Vec<Identity>> {
+        Ok(sqlx::query("SELECT id, title, source_url, original_hash, raw_text FROM recipes")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|r| Identity {
+                id: i(r, "id"),
+                title: s(r, "title"),
+                source_url: s(r, "source_url"),
+                hash: s(r, "original_hash"),
+                text: s(r, "raw_text"),
+            })
+            .collect())
+    }
+
+    /// Where an uploaded file really came from (e.g. a web page printed to
+    /// PDF). Changes the Source only if the user hasn't set one.
+    pub async fn set_found_source(&self, id: i64, url: &str) -> Result<()> {
+        sqlx::query(&self.q("UPDATE recipes SET source_url=?, source=CASE WHEN source=? THEN ? ELSE source END WHERE id=?"))
+            .bind(url)
+            .bind(USER_ENTERED)
+            .bind(url)
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// A ready recipe with a note about how it was made (e.g. basic parser used).
+    pub async fn set_warning(&self, id: i64, msg: &str) -> Result<()> {
+        sqlx::query(&self.q("UPDATE recipes SET error=? WHERE id=?")).bind(msg).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Put a recipe (back) in the queue: retry a failure, or "Re-run AI".
+    pub async fn requeue(&self, id: i64) -> Result<()> {
+        sqlx::query(&self.q("UPDATE recipes SET status='queued', error='' WHERE id=?"))
+            .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// After a crash or quit mid-job, put interrupted items back in line.
+    pub async fn reset_processing(&self) -> Result<()> {
+        self.exec("UPDATE recipes SET status='queued' WHERE status='processing'").await?;
+        Ok(())
+    }
+
+    pub async fn queue_count(&self) -> Result<i64> {
+        let row = sqlx::query(&self.q("SELECT COUNT(*) AS n FROM recipes WHERE status IN ('queued', 'processing')"))
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(i(&row, "n"))
+    }
+
+    // ---------- recipes ----------
+
+    pub async fn update(&self, id: i64, u: &RecipeUpdate) -> Result<()> {
+        let d = &u.draft;
+        sqlx::query(&self.q(
+            "UPDATE recipes SET title=?, description=?, category=?, cuisine=?, tags=?, source=?,
+               facts=?, ingredients=?, instructions=?, notes=?, updated_at=? WHERE id=?",
+        ))
+        .bind(&d.title)
+        .bind(&d.description)
+        .bind(&d.category)
+        .bind(&d.cuisine)
+        .bind(join_tags(&d.tags))
+        .bind(&u.source)
+        .bind(serde_json::to_string(&d.facts)?)
+        .bind(&d.ingredients)
+        .bind(&d.instructions)
+        .bind(&d.notes)
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn delete(&self, id: i64) -> Result<()> {
+        sqlx::query(&self.q("DELETE FROM photos WHERE recipe_id=?")).bind(id).execute(&self.pool).await?;
+        sqlx::query(&self.q("DELETE FROM plan_recipes WHERE recipe_id=?")).bind(id).execute(&self.pool).await?;
+        sqlx::query(&self.q("DELETE FROM recipes WHERE id=?")).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn get(&self, id: i64) -> Result<Option<Recipe>> {
+        let Some(row) = sqlx::query(&self.q(
+            "SELECT id, title, description, category, cuisine, tags, source, source_url, facts,
+               ingredients, instructions, notes, original_name, parsed_by, created_at, updated_at,
+               status, error, origin, units
+             FROM recipes WHERE id=?",
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+
+        let photos = sqlx::query(&self.q("SELECT id, is_cover, step FROM photos WHERE recipe_id=? ORDER BY is_cover DESC, id"))
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|p| Photo { id: i(p, "id"), is_cover: i(p, "is_cover") != 0, step: i(p, "step") })
+            .collect();
+
+        Ok(Some(Recipe {
+            id: i(&row, "id"),
+            draft: Draft {
+                title: s(&row, "title"),
+                description: s(&row, "description"),
+                category: s(&row, "category"),
+                cuisine: s(&row, "cuisine"),
+                tags: split_tags(&s(&row, "tags")),
+                facts: serde_json::from_str(&s(&row, "facts")).unwrap_or_default(),
+                ingredients: s(&row, "ingredients"),
+                instructions: s(&row, "instructions"),
+                notes: s(&row, "notes"),
+            },
+            source: s(&row, "source"),
+            source_url: s(&row, "source_url"),
+            original_name: s(&row, "original_name"),
+            parsed_by: s(&row, "parsed_by"),
+            created_at: s(&row, "created_at"),
+            updated_at: s(&row, "updated_at"),
+            status: s(&row, "status"),
+            error: s(&row, "error"),
+            origin: s(&row, "origin"),
+            units: s(&row, "units"),
+            photos,
+        }))
+    }
+
+    /// Search: every word in `q` must appear somewhere (title, tags, cuisine,
+    /// category, description, ingredients, instructions, notes, source).
+    /// Queued/failed items always appear (unless filtered by category/cuisine)
+    /// so you can see them.
+    pub async fn search(&self, q: &str, category: &str, cuisine: &str) -> Result<Vec<RecipeSummary>> {
+        let mut sql = String::from(
+            "SELECT r.id, r.title, r.description, r.category, r.cuisine, r.updated_at, r.status, r.error, r.ingredients,
+               (SELECT p.id FROM photos p WHERE p.recipe_id = r.id ORDER BY p.is_cover DESC, p.step DESC, p.id LIMIT 1) AS cover
+             FROM recipes r WHERE 1=1",
+        );
+        let hay = match self.kind {
+            Kind::Sqlite => "r.title||' '||r.tags||' '||r.cuisine||' '||r.category||' '||r.description||' '||r.ingredients||' '||r.instructions||' '||r.notes||' '||r.source",
+            _ => "CONCAT_WS(' ', r.title, r.tags, r.cuisine, r.category, r.description, r.ingredients, r.instructions, r.notes, r.source)",
+        };
+        let words: Vec<String> = q.split_whitespace().map(|w| format!("%{}%", w.to_lowercase())).collect();
+        for _ in &words {
+            sql.push_str(&format!(" AND LOWER({hay}) LIKE ?"));
+        }
+        if !category.is_empty() { sql.push_str(" AND r.category = ?"); }
+        if !cuisine.is_empty() { sql.push_str(" AND r.cuisine = ?"); }
+        // Pending items first (newest first), then recipes alphabetically.
+        sql.push_str(" ORDER BY CASE WHEN r.status = 'ready' THEN 1 ELSE 0 END, CASE WHEN r.status = 'ready' THEN 0 ELSE -r.id END, LOWER(r.title)");
+        let sql = self.q(&sql);
+        let mut query = sqlx::query(&sql);
+        for w in &words { query = query.bind(w.clone()); }
+        if !category.is_empty() { query = query.bind(category.to_string()); }
+        if !cuisine.is_empty() { query = query.bind(cuisine.to_string()); }
+
+        Ok(query
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|r| RecipeSummary {
+                id: i(r, "id"),
+                title: s(r, "title"),
+                description: s(r, "description"),
+                category: s(r, "category"),
+                cuisine: s(r, "cuisine"),
+                cover_photo: Some(i(r, "cover")).filter(|&c| c > 0),
+                updated_at: s(r, "updated_at"),
+                status: s(r, "status"),
+                error: s(r, "error"),
+                ingredient_names: crate::units::ingredient_names(&s(r, "ingredients")),
+            })
+            .collect())
+    }
+
+    pub async fn facet(&self, col: &str) -> Result<Vec<(String, i64)>> {
+        // `col` is only ever one of our own column names, never user input.
+        let sql = format!(
+            "SELECT {col} AS name, COUNT(*) AS n FROM recipes WHERE {col} <> '' AND status = 'ready' GROUP BY {col} ORDER BY {col}"
+        );
+        Ok(sqlx::query(&sql)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|r| (s(r, "name"), i(r, "n")))
+            .collect())
+    }
+
+    pub async fn set_units(&self, id: i64, units: &str) -> Result<()> {
+        sqlx::query(&self.q("UPDATE recipes SET units=? WHERE id=?")).bind(units).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    // ---------- meal plans ----------
+
+    /// (id, name, number of recipes)
+    pub async fn plans(&self) -> Result<Vec<(i64, String, i64)>> {
+        Ok(sqlx::query("SELECT p.id, p.name, (SELECT COUNT(*) FROM plan_recipes pr WHERE pr.plan_id = p.id) AS n FROM plans p ORDER BY LOWER(p.name)")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|r| (i(r, "id"), s(r, "name"), i(r, "n")))
+            .collect())
+    }
+
+    pub async fn create_plan(&self, name: &str) -> Result<i64> {
+        self.insert_returning("INSERT INTO plans (name, units, created_at) VALUES (?, '', ?)", vec![Bind::S(name.into()), Bind::S(now())], "plans").await
+    }
+
+    pub async fn rename_plan(&self, id: i64, name: &str) -> Result<()> {
+        sqlx::query(&self.q("UPDATE plans SET name=? WHERE id=?")).bind(name).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn delete_plan(&self, id: i64) -> Result<()> {
+        sqlx::query(&self.q("DELETE FROM plan_recipes WHERE plan_id=?")).bind(id).execute(&self.pool).await?;
+        sqlx::query(&self.q("DELETE FROM plans WHERE id=?")).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn plan_units(&self, id: i64) -> Result<String> {
+        Ok(sqlx::query(&self.q("SELECT units FROM plans WHERE id=?")).bind(id).fetch_optional(&self.pool).await?.map(|r| s(&r, "units")).unwrap_or_default())
+    }
+
+    pub async fn set_plan_units(&self, id: i64, units: &str) -> Result<()> {
+        sqlx::query(&self.q("UPDATE plans SET units=? WHERE id=?")).bind(units).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Recipes in a plan, in the order they were added.
+    pub async fn plan_recipe_ids(&self, id: i64) -> Result<Vec<i64>> {
+        Ok(sqlx::query(&self.q("SELECT recipe_id FROM plan_recipes WHERE plan_id=? ORDER BY id"))
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|r| i(r, "recipe_id"))
+            .collect())
+    }
+
+    pub async fn add_to_plan(&self, plan: i64, recipe: i64) -> Result<bool> {
+        let have = sqlx::query(&self.q("SELECT COUNT(*) AS n FROM plan_recipes WHERE plan_id=? AND recipe_id=?"))
+            .bind(plan)
+            .bind(recipe)
+            .fetch_one(&self.pool)
+            .await?;
+        if i(&have, "n") > 0 {
+            return Ok(false);
+        }
+        sqlx::query(&self.q("INSERT INTO plan_recipes (plan_id, recipe_id) VALUES (?, ?)")).bind(plan).bind(recipe).execute(&self.pool).await?;
+        Ok(true)
+    }
+
+    pub async fn remove_from_plan(&self, plan: i64, recipe: i64) -> Result<()> {
+        sqlx::query(&self.q("DELETE FROM plan_recipes WHERE plan_id=? AND recipe_id=?")).bind(plan).bind(recipe).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    // ---------- shopping list ----------
+
+    /// The shopping list, alphabetical.
+    pub async fn shopping(&self) -> Result<Vec<ShopItem>> {
+        Ok(sqlx::query("SELECT id, name, item_key, quantity, sources FROM shopping ORDER BY LOWER(name)")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|r| ShopItem { id: i(r, "id"), name: s(r, "name"), key: s(r, "item_key"), quantity: s(r, "quantity"), sources: s(r, "sources") })
+            .collect())
+    }
+
+    /// Add an item; if it's already on the list, add the quantities together.
+    pub async fn shop_add(&self, name: &str, key: &str, quantity: &str, source: &str, liquid: bool) -> Result<()> {
+        let existing = sqlx::query(&self.q("SELECT id, quantity, sources FROM shopping WHERE item_key = ?"))
+            .bind(key)
+            .fetch_optional(&self.pool)
+            .await?;
+        match existing {
+            Some(r) => {
+                let qty = crate::units::add_quantities(&s(&r, "quantity"), quantity, liquid);
+                // Each recipe name once, even when several arrive together.
+                let mut names: Vec<String> = s(&r, "sources").split(", ").filter(|x| !x.is_empty()).map(String::from).collect();
+                for src in source.split(", ").filter(|x| !x.is_empty()) {
+                    if !names.iter().any(|n| n == src) {
+                        names.push(src.to_string());
+                    }
+                }
+                let sources = names.join(", ");
+                sqlx::query(&self.q("UPDATE shopping SET quantity=?, sources=? WHERE id=?"))
+                    .bind(qty)
+                    .bind(sources)
+                    .bind(i(&r, "id"))
+                    .execute(&self.pool)
+                    .await?;
+            }
+            None => {
+                sqlx::query(&self.q("INSERT INTO shopping (name, item_key, quantity, sources, added_at) VALUES (?,?,?,?,?)"))
+                    .bind(name)
+                    .bind(key)
+                    .bind(quantity)
+                    .bind(source)
+                    .bind(now())
+                    .execute(&self.pool)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn shop_set_quantity(&self, id: i64, quantity: &str) -> Result<()> {
+        sqlx::query(&self.q("UPDATE shopping SET quantity=? WHERE id=?")).bind(quantity).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn shop_remove(&self, id: i64) -> Result<()> {
+        sqlx::query(&self.q("DELETE FROM shopping WHERE id=?")).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    pub async fn shop_clear(&self) -> Result<()> {
+        sqlx::query("DELETE FROM shopping").execute(&self.pool).await?;
+        Ok(())
+    }
+
+    // ---------- moving recipes between databases ----------
+
+    pub async fn all_ids(&self) -> Result<Vec<i64>> {
+        Ok(sqlx::query("SELECT id FROM recipes ORDER BY id").fetch_all(&self.pool).await?.iter().map(|r| i(r, "id")).collect())
+    }
+
+    /// Everything about one recipe, for writing to a file or another database.
+    pub async fn export_recipe(&self, id: i64) -> Result<Option<crate::transfer::Item>> {
+        let Some(r) = sqlx::query(&self.q(
+            "SELECT uid, title, description, category, cuisine, tags, source, source_url, facts, ingredients,
+               instructions, notes, raw_text, original_name, original_mime, original_blob, parsed_by,
+               created_at, updated_at, status, error, origin FROM recipes WHERE id = ?",
+        ))
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?
+        else {
+            return Ok(None);
+        };
+        let photos = sqlx::query(&self.q("SELECT is_cover, step, data FROM photos WHERE recipe_id = ? ORDER BY is_cover DESC, id"))
+            .bind(id)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .filter_map(|p| p.try_get::<Vec<u8>, _>("data").ok().map(|d| (i(p, "is_cover") != 0, i(p, "step"), d)))
+            .collect();
+        let status = s(&r, "status");
+        Ok(Some(crate::transfer::Item {
+            meta: crate::transfer::RecipeMeta {
+                uid: s(&r, "uid"),
+                title: s(&r, "title"),
+                description: s(&r, "description"),
+                category: s(&r, "category"),
+                cuisine: s(&r, "cuisine"),
+                tags: split_tags(&s(&r, "tags")),
+                source: s(&r, "source"),
+                source_url: s(&r, "source_url"),
+                facts: serde_json::from_str(&s(&r, "facts")).unwrap_or_default(),
+                ingredients: s(&r, "ingredients"),
+                instructions: s(&r, "instructions"),
+                notes: s(&r, "notes"),
+                raw_text: s(&r, "raw_text"),
+                original_name: s(&r, "original_name"),
+                original_mime: s(&r, "original_mime"),
+                parsed_by: s(&r, "parsed_by"),
+                created_at: s(&r, "created_at"),
+                updated_at: s(&r, "updated_at"),
+                status: if status == "processing" { "queued".into() } else { status },
+                error: s(&r, "error"),
+                origin: s(&r, "origin"),
+                photos: vec![],
+                original_file: None,
+            },
+            photos,
+            original: r.try_get::<Option<Vec<u8>>, _>("original_blob").ok().flatten(),
+        }))
+    }
+
+    /// (id, updated_at) of the recipe with this permanent id, if we have it.
+    pub async fn find_uid(&self, uid: &str) -> Result<Option<(i64, String)>> {
+        Ok(sqlx::query(&self.q("SELECT id, updated_at FROM recipes WHERE uid = ?"))
+            .bind(uid)
+            .fetch_optional(&self.pool)
+            .await?
+            .map(|r| (i(&r, "id"), s(&r, "updated_at"))))
+    }
+
+    /// Add or overwrite a recipe from a file or another database.
+    pub async fn put_recipe(&self, existing: Option<i64>, item: &crate::transfer::Item) -> Result<i64> {
+        let m = &item.meta;
+        let facts = serde_json::to_string(&m.facts)?;
+        let tags = join_tags(&m.tags);
+        let status = if m.status == "processing" { "queued".to_string() } else { m.status.clone() };
+        let vals = vec![
+            Bind::S(m.title.clone()), Bind::S(m.description.clone()), Bind::S(m.category.clone()), Bind::S(m.cuisine.clone()),
+            Bind::S(tags), Bind::S(m.source.clone()), Bind::S(m.source_url.clone()), Bind::S(facts),
+            Bind::S(m.ingredients.clone()), Bind::S(m.instructions.clone()), Bind::S(m.notes.clone()), Bind::S(m.raw_text.clone()),
+            Bind::S(m.original_name.clone()), Bind::S(m.original_mime.clone()), Bind::B(item.original.clone()), Bind::S(m.parsed_by.clone()),
+            Bind::S(m.created_at.clone()), Bind::S(m.updated_at.clone()), Bind::S(status), Bind::S(m.error.clone()),
+            Bind::S(m.origin.clone()), Bind::S(m.uid.clone()),
+        ];
+        let id = match existing {
+            None => {
+                self.insert_returning(
+                    "INSERT INTO recipes (title, description, category, cuisine, tags, source, source_url, facts,
+                       ingredients, instructions, notes, raw_text, original_name, original_mime, original_blob,
+                       parsed_by, created_at, updated_at, status, error, origin, uid)
+                     VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    vals,
+                    "recipes",
+                )
+                .await?
+            }
+            Some(id) => {
+                let sql = self.q(
+                    "UPDATE recipes SET title=?, description=?, category=?, cuisine=?, tags=?, source=?, source_url=?,
+                       facts=?, ingredients=?, instructions=?, notes=?, raw_text=?, original_name=?, original_mime=?,
+                       original_blob=?, parsed_by=?, created_at=?, updated_at=?, status=?, error=?, origin=?, uid=?
+                     WHERE id=?",
+                );
+                let mut q = sqlx::query(&sql);
+                for b in vals {
+                    q = match b { Bind::S(v) => q.bind(v), Bind::I(v) => q.bind(v), Bind::B(v) => q.bind(v) };
+                }
+                q.bind(id).execute(&self.pool).await?;
+                sqlx::query(&self.q("DELETE FROM photos WHERE recipe_id=?")).bind(id).execute(&self.pool).await?;
+                id
+            }
+        };
+        for (cover, step, data) in &item.photos {
+            self.insert_returning(
+                "INSERT INTO photos (recipe_id, mime, data, is_cover, created_at, step) VALUES (?,?,?,?,?,?)",
+                vec![Bind::I(id), Bind::S("image/jpeg".into()), Bind::B(Some(data.clone())), Bind::I(*cover as i64), Bind::S(now()), Bind::I(*step)],
+                "photos",
+            )
+            .await?;
+        }
+        Ok(id)
+    }
+
+    /// Of these recipes, the ones that still need the AI (basic parser,
+    /// failed, or never processed).
+    pub async fn needing_ai(&self, ids: &[i64]) -> Result<Vec<i64>> {
+        let mut out = vec![];
+        for &id in ids {
+            if let Some(r) = sqlx::query(&self.q("SELECT parsed_by, status FROM recipes WHERE id=?")).bind(id).fetch_optional(&self.pool).await? {
+                let (p, st) = (s(&r, "parsed_by"), s(&r, "status"));
+                if !p.starts_with("AI") || st != "ready" {
+                    out.push(id);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// How many of these are still waiting or being processed.
+    pub async fn pending_among(&self, ids: &[i64]) -> Result<usize> {
+        let mut n = 0;
+        for &id in ids {
+            if let Some(r) = sqlx::query(&self.q("SELECT status FROM recipes WHERE id=?")).bind(id).fetch_optional(&self.pool).await? {
+                if matches!(s(&r, "status").as_str(), "queued" | "processing") {
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
+    // ---------- photos ----------
+
+    pub async fn add_photo(&self, recipe_id: i64, mime: &str, data: Vec<u8>) -> Result<i64> {
+        let has_any = sqlx::query(&self.q("SELECT COUNT(*) AS n FROM photos WHERE recipe_id=? AND step=0"))
+            .bind(recipe_id)
+            .fetch_one(&self.pool)
+            .await?;
+        let is_cover: i64 = if i(&has_any, "n") == 0 { 1 } else { 0 };
+        self.insert_returning(
+            "INSERT INTO photos (recipe_id, mime, data, is_cover, created_at) VALUES (?,?,?,?,?)",
+            vec![Bind::I(recipe_id), Bind::S(mime.into()), Bind::B(Some(data)), Bind::I(is_cover), Bind::S(now())],
+            "photos",
+        )
+        .await
+    }
+
+    /// Add a photo that illustrates one step (never the main photo).
+    pub async fn add_step_photo(&self, recipe_id: i64, data: Vec<u8>, step: i64) -> Result<i64> {
+        self.insert_returning(
+            "INSERT INTO photos (recipe_id, mime, data, is_cover, created_at, step) VALUES (?,?,?,?,?,?)",
+            vec![Bind::I(recipe_id), Bind::S("image/jpeg".into()), Bind::B(Some(data)), Bind::I(0), Bind::S(now()), Bind::I(step)],
+            "photos",
+        )
+        .await
+    }
+
+    /// Move a photo to a step (0 = an ordinary photo).
+    pub async fn set_photo_step(&self, id: i64, step: i64) -> Result<()> {
+        let rid = self.photo_recipe(id).await?;
+        sqlx::query(&self.q("UPDATE photos SET step=?, is_cover=0 WHERE id=?")).bind(step).bind(id).execute(&self.pool).await?;
+        self.ensure_cover(rid).await
+    }
+
+    /// The main photo is one of the ordinary photos, if there are any.
+    async fn ensure_cover(&self, rid: i64) -> Result<()> {
+        let left = sqlx::query(&self.q("SELECT COUNT(*) AS n FROM photos WHERE recipe_id=? AND is_cover=1"))
+            .bind(rid)
+            .fetch_one(&self.pool)
+            .await?;
+        if i(&left, "n") == 0 {
+            if let Some(first) = sqlx::query(&self.q("SELECT id FROM photos WHERE recipe_id=? AND step=0 ORDER BY id LIMIT 1"))
+                .bind(rid)
+                .fetch_optional(&self.pool)
+                .await?
+                .map(|r| i(&r, "id"))
+            {
+                sqlx::query(&self.q("UPDATE photos SET is_cover=1 WHERE id=?")).bind(first).execute(&self.pool).await?;
+            }
+        }
+        Ok(())
+    }
+
+    pub async fn photo(&self, id: i64) -> Result<Option<Vec<u8>>> {
+        let row = sqlx::query(&self.q("SELECT data FROM photos WHERE id=?")).bind(id).fetch_optional(&self.pool).await?;
+        Ok(row.and_then(|r| r.try_get::<Vec<u8>, _>("data").ok()))
+    }
+
+    async fn photo_recipe(&self, id: i64) -> Result<i64> {
+        let row = sqlx::query(&self.q("SELECT recipe_id FROM photos WHERE id=?")).bind(id).fetch_one(&self.pool).await?;
+        Ok(i(&row, "recipe_id"))
+    }
+
+    pub async fn delete_photo(&self, id: i64) -> Result<()> {
+        let rid = self.photo_recipe(id).await?;
+        sqlx::query(&self.q("DELETE FROM photos WHERE id=?")).bind(id).execute(&self.pool).await?;
+        self.ensure_cover(rid).await
+    }
+
+    pub async fn set_cover(&self, id: i64) -> Result<()> {
+        let rid = self.photo_recipe(id).await?;
+        sqlx::query(&self.q("UPDATE photos SET is_cover=0 WHERE recipe_id=?")).bind(rid).execute(&self.pool).await?;
+        // The main photo is an ordinary photo, so it leaves its step if it had one.
+        sqlx::query(&self.q("UPDATE photos SET is_cover=1, step=0 WHERE id=?")).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Step photos for printing: (step, JPEG), in step order.
+    pub async fn step_photos(&self, recipe_id: i64) -> Result<Vec<(i64, Vec<u8>)>> {
+        Ok(sqlx::query(&self.q("SELECT step, data FROM photos WHERE recipe_id=? AND step>0 ORDER BY step, id"))
+            .bind(recipe_id)
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .filter_map(|r| r.try_get::<Vec<u8>, _>("data").ok().map(|d| (i(r, "step"), d)))
+            .collect())
+    }
+
+    pub async fn cover_photo(&self, recipe_id: i64) -> Result<Option<Vec<u8>>> {
+        let row = sqlx::query(&self.q("SELECT data FROM photos WHERE recipe_id=? AND step=0 ORDER BY is_cover DESC, id LIMIT 1"))
+            .bind(recipe_id)
+            .fetch_optional(&self.pool)
+            .await?;
+        Ok(row.and_then(|r| r.try_get::<Vec<u8>, _>("data").ok()))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ShopItem {
+    pub id: i64,
+    pub name: String,
+    pub key: String,
+    pub quantity: String,
+    /// Which recipes it's for: "Egg Bread, Nonna's Lasagna"
+    pub sources: String,
+}
+
+enum Bind {
+    S(String),
+    I(i64),
+    B(Option<Vec<u8>>),
+}

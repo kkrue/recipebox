@@ -1,0 +1,16 @@
+# Build output
+target/
+build/
+
+# Personal data: never commit
+recipes.db*
+recipebox.toml
+secrets.toml
+*.export
+*.import
+
+# Test documents (family recipes, scans): kept locally only
+testfiles/
+
+# macOS
+.DS_Store

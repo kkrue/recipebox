@@ -1,0 +1,240 @@
+// On Windows, open as a normal app without a console window.
+#![cfg_attr(windows, windows_subsystem = "windows")]
+//! Recipe Box: a recipe document manager for Mac and Windows.
+//! Drop in a PDF/Word/text/photo or a web address; it becomes a standard
+//! recipe card, tagged and searchable, exportable as PDF.
+
+mod ai;
+mod cloud;
+mod config;
+mod db;
+mod engine;
+mod extract;
+mod gui;
+mod manual;
+mod model;
+mod pdf;
+mod photos;
+mod print;
+mod update;
+mod secrets;
+mod transfer;
+mod units;
+mod web;
+
+use eframe::egui;
+use std::fs::File;
+
+fn main() {
+    update::clean_up();
+    // recipebox --update: look for a newer version and install it (no questions).
+    if std::env::args().nth(1).as_deref() == Some("--update") {
+        let rt = tokio::runtime::Runtime::new().expect("runtime");
+        let code = rt.block_on(async {
+            match update::check().await {
+                Ok(None) => { println!("Recipe Box {} is up to date.", update::VERSION); 0 }
+                Ok(Some(rel)) => match update::install(&rel).await {
+                    Ok(()) => { println!("Updated to {}.", rel.version); 0 }
+                    Err(e) => { eprintln!("Couldn't update: {e:#}"); 1 }
+                },
+                Err(e) => { eprintln!("Couldn't check for updates: {e:#}"); 1 }
+            }
+        });
+        std::process::exit(code);
+    }
+    // Troubleshooting: `recipebox --extract FILE...` prints the text read from each file.
+    let args: Vec<String> = std::env::args().collect();
+    // recipebox --scan-photos PAGE.jpg OUTDIR: find the photos on a scanned page
+    // and save each crop plus a labeled copy of the page (no database, no AI).
+    if args.get(1).map(String::as_str) == Some("--scan-photos") {
+        let (Some(file), Some(out)) = (args.get(2), args.get(3)) else {
+            eprintln!("usage: recipebox --scan-photos PAGE.jpg OUTDIR");
+            std::process::exit(2);
+        };
+        let page = image25::open(file).unwrap_or_else(|e| { eprintln!("{e}"); std::process::exit(1) });
+        let found = photos::find(&page);
+        let _ = std::fs::create_dir_all(out);
+        for (i, r) in found.iter().enumerate() {
+            println!("photo {}: x={} y={} {}x{}", i + 1, r.x, r.y, r.w, r.h);
+            let _ = photos::crop(&page, *r).to_rgb8().save(format!("{out}/photo-{}.jpg", i + 1));
+        }
+        for (i, r) in found.iter().enumerate() {
+            if let Some(b) = photos::text_band(&page, *r, &found, false) {
+                let _ = photos::crop(&page, b).to_rgb8().save(format!("{out}/below-{}.jpg", i + 1));
+            }
+        }
+        println!("{} photo(s) found", found.len());
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--check-keychain") {
+        println!("{}", secrets::self_test());
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--extract") {
+        for path in &args[2..] {
+            println!("===== {path}");
+            match std::fs::read(path).map_err(anyhow::Error::from).and_then(|b| extract::extract(path, &b)) {
+                Ok(extract::Extracted::Text(t)) => println!("{t}"),
+                Ok(extract::Extracted::Image { .. }) => println!("(image: needs the vision model)"),
+                Err(e) => println!("ERROR: {e}"),
+            }
+        }
+        return;
+    }
+
+    // Command line, for scripting (and testing):
+    //   recipebox --export FILE        write all recipes to a recipe file
+    //   recipebox --import FILE        merge a recipe file
+    //   recipebox --process IN OUT     import IN, run it through the AI, write OUT
+    if matches!(args.get(1).map(String::as_str), Some("--export" | "--import" | "--process" | "--check-duplicate" | "--add" | "--pdf")) {
+        std::process::exit(match cli(&args) {
+            Ok(msg) => {
+                println!("{msg}");
+                0
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                1
+            }
+        });
+    }
+
+    // Only one copy at a time.
+    let lock_path = config::data_dir().join("recipebox.lock");
+    let lock = File::options().create(true).truncate(false).write(true).open(&lock_path);
+    // After "Switch database" the old copy is still closing; wait for it.
+    let tries = if std::env::var_os("RECIPEBOX_RESTART").is_some() { 50 } else { 1 };
+    let mut held = None;
+    if let Ok(f) = lock {
+        for _ in 0..tries {
+            if f.try_lock().is_ok() {
+                held = Some(f);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    let Some(_lock) = held else {
+        fatal("Recipe Box is already running.");
+        return;
+    };
+
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("tokio runtime");
+    let cfg = config::Config::load();
+    let db = match rt.block_on(db::Db::connect(&cfg.database_url)) {
+        Ok(db) => db,
+        Err(e) => {
+            fatal(&format!(
+                "Couldn't open the recipe database.\n\n{e}\n\nDatabase: {}\nSettings folder: {}",
+                cfg.database_url,
+                config::data_dir().display()
+            ));
+            return;
+        }
+    };
+    let eng = engine::Engine::new(db, cfg, rt.handle().clone());
+    eng.start_worker();
+    eng.start_ai_monitor();
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Recipe Box")
+            .with_app_id("recipebox")
+            .with_inner_size([1240.0, 840.0])
+            .with_min_inner_size([860.0, 560.0])
+            .with_drag_and_drop(true)
+            .with_icon(std::sync::Arc::new(app_icon())),
+        persist_window: true,
+        ..Default::default()
+    };
+    if let Err(e) = eframe::run_native("Recipe Box", options, Box::new(move |cc| Ok(Box::new(gui::App::new(cc, eng))))) {
+        fatal(&format!("Recipe Box couldn't open its window: {e}"));
+    }
+    drop(rt);
+}
+
+fn cli(args: &[String]) -> anyhow::Result<String> {
+    use anyhow::{anyhow, Context};
+    let arg = |n: usize| args.get(n).map(std::path::PathBuf::from).ok_or_else(|| anyhow!("missing file name"));
+    let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
+    let cfg = config::Config::load();
+    let db = rt.block_on(db::Db::connect(&cfg.database_url)).context("opening the database")?;
+    let eng = engine::Engine::new(db, cfg, rt.handle().clone());
+    rt.block_on(async {
+        match args[1].as_str() {
+            "--export" => {
+                let n = eng.export_all(&arg(2)?).await?;
+                Ok(format!("exported {n} recipes"))
+            }
+            "--import" => Ok(eng.import_file(&arg(2)?).await?.summary()),
+            // recipebox --add FILE: import one file, wait for it, report (handy for testing).
+            "--add" => {
+                eng.refresh_ai_status().await;
+                eng.start_worker();
+                let id = eng.add_file(&arg(2)?).await?;
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    let r = eng.db.get(id).await?.ok_or_else(|| anyhow!("recipe vanished"))?;
+                    if r.status == "ready" || r.status == "failed" {
+                        let mut out = format!("{} [{}] {}\n", r.draft.title, r.status, r.parsed_by);
+                        if !r.error.is_empty() {
+                            out += &format!("note: {}\n", r.error);
+                        }
+                        let steps = ai::steps(&r.draft.instructions);
+                        for (i, s) in steps.iter().enumerate() {
+                            let ph: Vec<String> = r.photos.iter().filter(|p| p.step == i as i64 + 1).map(|p| format!("photo #{}", p.id)).collect();
+                            out += &format!("{}. {}{}\n", i + 1, s.chars().take(60).collect::<String>(), if ph.is_empty() { String::new() } else { format!("   <- {}", ph.join(", ")) });
+                        }
+                        let loose = r.photos.iter().filter(|p| p.step == 0).count();
+                        out += &format!("{loose} photo(s) not tied to a step");
+                        return Ok(out);
+                    }
+                }
+            }
+            // recipebox --pdf RECIPE_ID OUT.pdf: export one recipe with its photos.
+            "--pdf" => {
+                let id: i64 = args.get(2).and_then(|v| v.parse().ok()).ok_or_else(|| anyhow!("usage: --pdf RECIPE_ID OUT.pdf"))?;
+                let r = eng.db.get(id).await?.ok_or_else(|| anyhow!("no recipe {id}"))?;
+                let cover = eng.db.cover_photo(id).await?;
+                let steps = eng.db.step_photos(id).await?;
+                let bytes = pdf::render(&r, cover, steps)?;
+                std::fs::write(arg(3)?, &bytes)?;
+                Ok(format!("wrote {} bytes", bytes.len()))
+            }
+            "--check-duplicate" => Ok(match eng.suspect_duplicate(&engine::Incoming::File(arg(2)?)).await? {
+                Some(t) => format!("looks like \u{201c}{t}\u{201d}"),
+                None => "no duplicate found".into(),
+            }),
+            _ => {
+                eng.refresh_ai_status().await;
+                eng.start_worker();
+                let msg = eng.process_for_someone(&arg(2)?, &arg(3)?).await?;
+                println!("{msg}");
+                while eng.batch_active() {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                }
+                let notes = std::mem::take(&mut *eng.notices.lock().unwrap());
+                Ok(notes.into_iter().map(|n| n.0).collect::<Vec<_>>().join("\n"))
+            }
+        }
+    })
+}
+
+/// The Recipe Box logo as the window/Dock icon (instead of egui's default "e").
+fn app_icon() -> egui::IconData {
+    let img = image25::load_from_memory(include_bytes!("../packaging/icon-1024.png"))
+        .map(|i| i.resize(512, 512, image25::imageops::FilterType::Lanczos3).to_rgba8());
+    match img {
+        Ok(i) => egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() },
+        Err(_) => egui::IconData::default(),
+    }
+}
+
+fn fatal(msg: &str) {
+    eprintln!("{msg}");
+    let _ = rfd::MessageDialog::new()
+        .set_title("Recipe Box")
+        .set_description(msg)
+        .set_level(rfd::MessageLevel::Error)
+        .show();
+}
