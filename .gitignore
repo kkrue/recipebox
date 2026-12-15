@@ -14,3 +14,6 @@ testfiles/
 
 # macOS
 .DS_Store
+
+# Notes for Claude about this home setup (kept private)
+CLAUDE.md
