@@ -18,21 +18,25 @@ pub struct Config {
     pub vision_model: String,
     /// How recipes show measurements unless switched: "written", "metric", "us".
     pub measurements: String,
-    /// Which AI reads recipes: "ollama" (this computer), "gemini" or "claude".
+    /// Which AI reads recipes: "ollama" (this computer), "gemini", "claude", "openai" or "local".
     pub ai_provider: String,
     /// Gemini / Claude model ("" = pick automatically).
     pub gemini_model: String,
     pub claude_model: String,
+    pub openai_model: String,
     /// API keys: held in memory only. They're stored in the system password
     /// store (see secrets.rs), never in this file or the database.
     #[serde(skip)]
     pub gemini_key: String,
     #[serde(skip)]
     pub claude_key: String,
+    #[serde(skip)]
+    pub openai_key: String,
     /// Whether a key is saved in the password store, so Settings can say so
     /// without opening the Keychain. Keys are only read when that AI is used.
     pub gemini_key_saved: bool,
     pub claude_key_saved: bool,
+    pub openai_key_saved: bool,
     /// Another local AI server with an OpenAI-style API (LM Studio, llama.cpp,
     /// mlx-lm...): its address, model ("" = first offered), and optional key.
     pub local_url: String,
@@ -86,8 +90,11 @@ impl Default for Config {
             gemini_key: String::new(),
             gemini_model: String::new(),
             claude_key: String::new(),
+            openai_key: String::new(),
+            openai_model: String::new(),
             gemini_key_saved: false,
             claude_key_saved: false,
+            openai_key_saved: false,
             local_url: "http://localhost:1234/v1".into(),
             local_model: String::new(),
             local_key: String::new(),
@@ -132,6 +139,7 @@ impl Config {
         if let Some(v) = env("OLLAMA_VISION_MODEL") { cfg.vision_model = v; }
         if let Some(v) = env("GEMINI_API_KEY") { cfg.gemini_key = v; }
         if let Some(v) = env("ANTHROPIC_API_KEY") { cfg.claude_key = v; }
+        if let Some(v) = env("OPENAI_API_KEY") { cfg.openai_key = v; }
         if let Some(v) = env("RECIPEBOX_AI") { cfg.ai_provider = v; }
         cfg
     }
@@ -164,6 +172,7 @@ impl Config {
         out.database_url = split_password(&self.database_url).0;
         out.gemini_key_saved = false;
         out.claude_key_saved = false;
+        out.openai_key_saved = false;
         out.local_key_saved = false;
         let body = format!(
             "# Recipe Box settings, exported to set up another computer.\n# API keys and passwords are not included; enter them again in Settings.\n{}",
@@ -184,6 +193,7 @@ impl Config {
         cfg.database_url = split_password(&cfg.database_url).0;
         cfg.gemini_key_saved = false;
         cfg.claude_key_saved = false;
+        cfg.openai_key_saved = false;
         cfg.local_key_saved = false;
         Ok(cfg)
     }

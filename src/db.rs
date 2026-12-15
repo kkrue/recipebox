@@ -117,15 +117,37 @@ impl Db {
         } else {
             bail!("database_url must start with sqlite:, postgres:, or mysql: (got {url})");
         };
-        let pool = AnyPoolOptions::new()
-            .max_connections(5)
-            .acquire_timeout(std::time::Duration::from_secs(10))
-            .connect(&url)
-            .await?;
+        let pool = Self::open_pool(&url, kind).await?;
         let db = Db { pool, kind };
         db.migrate().await?;
         db.drop_processed_originals().await?;
         Ok(db)
+    }
+
+    /// Open the connection pool. The first time a Mac app reaches a server on
+    /// the home network, macOS asks whether it may; until that's answered the
+    /// connection fails with "no route to host". So on a Mac, that error gets
+    /// more tries for a while (time to click Allow) before giving up with a
+    /// hint about where the permission lives.
+    async fn open_pool(url: &str, kind: Kind) -> Result<sqlx::AnyPool> {
+        let open = || AnyPoolOptions::new().max_connections(5).acquire_timeout(std::time::Duration::from_secs(10)).connect(url);
+        let mut waited = 0;
+        loop {
+            match open().await {
+                Ok(p) => return Ok(p),
+                Err(e) if kind != Kind::Sqlite && cfg!(target_os = "macos") && looks_like_local_network_block(&e.to_string()) => {
+                    if waited >= 40 {
+                        bail!(
+                            "{e}\n\nmacOS may be blocking Recipe Box from your home network. Allow it in the prompt, \
+                             or in System Settings → Privacy & Security → Local Network, then try again."
+                        );
+                    }
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    waited += 2;
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
     }
 
     /// Rewrite `?` placeholders for PostgreSQL.
@@ -282,6 +304,13 @@ impl Db {
         if self.exec("SELECT step FROM photos WHERE 1 = 0").await.is_err() {
             let col = if self.kind == Kind::Sqlite { "INTEGER NOT NULL DEFAULT 0" } else { "BIGINT NOT NULL DEFAULT 0" };
             self.exec(&format!("ALTER TABLE photos ADD COLUMN step {col}")).await?;
+        }
+        // Version 7: the recycle bin. A deleted recipe has status 'deleted'; it
+        // remembers when, and what its status was, so it can be put back.
+        if self.exec("SELECT deleted_at FROM recipes WHERE 1 = 0").await.is_err() {
+            let col = if self.kind == Kind::MySql { "VARCHAR(32) NOT NULL DEFAULT ''" } else { "TEXT NOT NULL DEFAULT ''" };
+            self.exec(&format!("ALTER TABLE recipes ADD COLUMN deleted_at {col}")).await?;
+            self.exec(&format!("ALTER TABLE recipes ADD COLUMN prev_status {col}")).await?;
         }
         let missing: Vec<i64> = sqlx::query("SELECT id FROM recipes WHERE uid = ''")
             .fetch_all(&self.pool)
@@ -475,7 +504,9 @@ impl Db {
         sqlx::query(&self.q(
             "UPDATE recipes SET title=?, description=?, category=?, cuisine=?, tags=?, facts=?,
                ingredients=?, instructions=?, notes=?, raw_text=?, parsed_by=?, updated_at=?,
-               status='ready', error='', original_blob=NULL WHERE id=?",
+               status=CASE WHEN status = 'deleted' THEN 'deleted' ELSE 'ready' END,
+               prev_status=CASE WHEN status = 'deleted' THEN 'ready' ELSE prev_status END,
+               error='', original_blob=NULL WHERE id=?",
         ))
         .bind(&d.title)
         .bind(&d.description)
@@ -507,7 +538,7 @@ impl Db {
 
     /// What duplicate checks compare against, for every recipe.
     pub async fn identities(&self) -> Result<Vec<Identity>> {
-        Ok(sqlx::query("SELECT id, title, source_url, original_hash, raw_text FROM recipes")
+        Ok(sqlx::query("SELECT id, title, source_url, original_hash, raw_text FROM recipes WHERE status <> 'deleted'")
             .fetch_all(&self.pool)
             .await?
             .iter()
@@ -587,7 +618,60 @@ impl Db {
         Ok(())
     }
 
+    /// Move a recipe to the recycle bin. It keeps its photos and its groups.
     pub async fn delete(&self, id: i64) -> Result<()> {
+        sqlx::query(&self.q(
+            "UPDATE recipes SET prev_status = status, status = 'deleted', deleted_at = ? WHERE id = ? AND status <> 'deleted'",
+        ))
+        .bind(now())
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// Take a recipe out of the recycle bin. One that was being read by the
+    /// AI goes back in the queue.
+    pub async fn restore(&self, id: i64) -> Result<()> {
+        sqlx::query(&self.q(
+            "UPDATE recipes SET status = CASE WHEN prev_status IN ('', 'processing') THEN
+                 CASE WHEN prev_status = 'processing' THEN 'queued' ELSE 'ready' END ELSE prev_status END,
+               prev_status = '', deleted_at = '' WHERE id = ? AND status = 'deleted'",
+        ))
+        .bind(id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    /// What's in the recycle bin: (id, title, when deleted), newest first.
+    pub async fn deleted(&self) -> Result<Vec<(i64, String, String)>> {
+        Ok(sqlx::query("SELECT id, title, deleted_at FROM recipes WHERE status = 'deleted' ORDER BY deleted_at DESC, id DESC")
+            .fetch_all(&self.pool)
+            .await?
+            .iter()
+            .map(|r| (i(r, "id"), s(r, "title"), s(r, "deleted_at")))
+            .collect())
+    }
+
+    /// Empty the recycle bin of everything deleted before `before`
+    /// ("YYYY-MM-DD HH:MM:SS"; everything if None). Returns how many went.
+    pub async fn purge_deleted(&self, before: Option<&str>) -> Result<usize> {
+        let ids: Vec<i64> = self
+            .deleted()
+            .await?
+            .into_iter()
+            .filter(|(_, _, at)| before.is_none_or(|b| at.as_str() < b))
+            .map(|(id, _, _)| id)
+            .collect();
+        for &id in &ids {
+            self.purge(id).await?;
+        }
+        Ok(ids.len())
+    }
+
+    /// Delete a recipe for good, with its photos.
+    pub async fn purge(&self, id: i64) -> Result<()> {
         sqlx::query(&self.q("DELETE FROM photos WHERE recipe_id=?")).bind(id).execute(&self.pool).await?;
         sqlx::query(&self.q("DELETE FROM plan_recipes WHERE recipe_id=?")).bind(id).execute(&self.pool).await?;
         sqlx::query(&self.q("DELETE FROM recipes WHERE id=?")).bind(id).execute(&self.pool).await?;
@@ -651,7 +735,7 @@ impl Db {
         let mut sql = String::from(
             "SELECT r.id, r.title, r.description, r.category, r.cuisine, r.updated_at, r.status, r.error, r.ingredients,
                (SELECT p.id FROM photos p WHERE p.recipe_id = r.id ORDER BY p.is_cover DESC, p.step DESC, p.id LIMIT 1) AS cover
-             FROM recipes r WHERE 1=1",
+             FROM recipes r WHERE r.status <> 'deleted'",
         );
         let hay = match self.kind {
             Kind::Sqlite => "r.title||' '||r.tags||' '||r.cuisine||' '||r.category||' '||r.description||' '||r.ingredients||' '||r.instructions||' '||r.notes||' '||r.source",
@@ -712,7 +796,7 @@ impl Db {
 
     /// (id, name, number of recipes)
     pub async fn plans(&self) -> Result<Vec<(i64, String, i64)>> {
-        Ok(sqlx::query("SELECT p.id, p.name, (SELECT COUNT(*) FROM plan_recipes pr WHERE pr.plan_id = p.id) AS n FROM plans p ORDER BY LOWER(p.name)")
+        Ok(sqlx::query("SELECT p.id, p.name, (SELECT COUNT(*) FROM plan_recipes pr JOIN recipes r ON r.id = pr.recipe_id AND r.status <> 'deleted' WHERE pr.plan_id = p.id) AS n FROM plans p ORDER BY LOWER(p.name)")
             .fetch_all(&self.pool)
             .await?
             .iter()
@@ -746,7 +830,7 @@ impl Db {
 
     /// Recipes in a plan, in the order they were added.
     pub async fn plan_recipe_ids(&self, id: i64) -> Result<Vec<i64>> {
-        Ok(sqlx::query(&self.q("SELECT recipe_id FROM plan_recipes WHERE plan_id=? ORDER BY id"))
+        Ok(sqlx::query(&self.q("SELECT pr.recipe_id FROM plan_recipes pr JOIN recipes r ON r.id = pr.recipe_id AND r.status <> 'deleted' WHERE pr.plan_id=? ORDER BY pr.id"))
             .bind(id)
             .fetch_all(&self.pool)
             .await?
@@ -1096,4 +1180,55 @@ enum Bind {
     S(String),
     I(i64),
     B(Option<Vec<u8>>),
+}
+
+#[cfg(test)]
+mod bin_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn recycle_bin() {
+        sqlx::any::install_default_drivers();
+        let path = std::env::temp_dir().join(format!("rb-bin-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}?mode=rwc", path.display())).await.unwrap();
+        let d = Draft { title: "Lemonade".into(), ..Default::default() };
+        let id = db.insert_ready(&d).await.unwrap();
+        let plan = db.create_plan("Picnic").await.unwrap();
+        db.add_to_plan(plan, id).await.unwrap();
+
+        db.delete(id).await.unwrap();
+        assert!(db.search("", "", "").await.unwrap().is_empty(), "hidden from the list");
+        assert!(db.plan_recipe_ids(plan).await.unwrap().is_empty(), "hidden from its group");
+        assert_eq!(db.deleted().await.unwrap().len(), 1);
+
+        db.restore(id).await.unwrap();
+        let r = db.get(id).await.unwrap().unwrap();
+        assert_eq!(r.status, "ready");
+        assert_eq!(db.plan_recipe_ids(plan).await.unwrap(), vec![id], "back in its group");
+
+        // The 30-day cleanup only takes what's older than the cutoff.
+        db.delete(id).await.unwrap();
+        assert_eq!(db.purge_deleted(Some("2000-01-01 00:00:00")).await.unwrap(), 0);
+        assert_eq!(db.purge_deleted(Some("9999-01-01 00:00:00")).await.unwrap(), 1);
+        assert!(db.get(id).await.unwrap().is_none(), "gone for good");
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// The error macOS gives while it asks about local network access (or after
+/// it was refused): no route to the host, or the network unreachable.
+fn looks_like_local_network_block(e: &str) -> bool {
+    let e = e.to_lowercase();
+    e.contains("no route to host") || e.contains("os error 65") || e.contains("network is unreachable") || e.contains("os error 51")
+}
+
+#[cfg(test)]
+mod network_tests {
+    #[test]
+    fn local_network_block() {
+        assert!(super::looks_like_local_network_block("error communicating with database: No route to host (os error 65)"));
+        assert!(!super::looks_like_local_network_block("password authentication failed for user \"recipebox\""));
+        assert!(!super::looks_like_local_network_block("Connection refused (os error 61)"));
+    }
 }

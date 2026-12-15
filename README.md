@@ -12,7 +12,7 @@ The guiding rule: **the app does it, and you fix it if you have to.** It makes i
 - **One standard card:** title, one-line description, facts bar (oven, time, servings), grouped ingredients, numbered steps, notes, category and cuisine.
 - **Step-by-step photos:** on a scanned cookbook page, the photos are found and cut out without AI, then matched to their steps by reading the text printed beside each one. They appear under their steps on screen and in the PDF.
 - **Instant, queued processing:** adding returns at once; a background worker reads recipes one at a time, and the queue survives restarts.
-- **Choice of AI:** a local model through [Ollama](https://ollama.com) or any OpenAI-compatible local server (LM Studio, llama.cpp, mlx-lm), free and private; or Google Gemini or Anthropic Claude (online, a fraction of a cent per recipe). Without any AI, a built-in parser still brings recipes in, ready for **Re-run AI** later.
+- **Choice of AI:** a local model through [Ollama](https://ollama.com) or any OpenAI-compatible local server (LM Studio, llama.cpp, mlx-lm), free and private; or Google Gemini, Anthropic Claude or OpenAI ChatGPT (online, a fraction of a cent per recipe). Without any AI, a built-in parser still brings recipes in, ready for **Re-run AI** later.
 - **Metric / US on the fly:** weights, liquids, oven temperatures and pan sizes convert, including amounts written inside sentences; dry ingredients measured by volume are left alone. The choice is remembered per recipe.
 - **Groups and a shopping list:** an ingredient list per group (deduplicated, totaled, in either unit system), and one shopping list fed by right-clicking any ingredient.
 - **Duplicate detection** before adding: same file (by fingerprint), same web address, or nearly the same text.
@@ -80,6 +80,7 @@ Open **Settings → AI** and pick one:
 - **Another AI server:** any server with the OpenAI-style API, such as [LM Studio](https://lmstudio.ai), llama.cpp's `llama-server` or `mlx_lm.server`. Recipe Box asks for structured JSON and falls back to plain JSON mode on servers that don't support schemas. This is also the way to run models too large for Ollama's default builds on a given machine, such as Qwen 4 on a 24 GB Mac via llama.cpp with its n-gram table kept on the SSD.
 - **Google Gemini:** an API key from [Google AI Studio](https://aistudio.google.com/apikey).
 - **Anthropic Claude:** an API key from the [Claude Console](https://platform.claude.com/).
+- **OpenAI ChatGPT:** an API key from [platform.openai.com/api-keys](https://platform.openai.com/api-keys).
 
 With a cloud provider, Recipe Box checks the key, lists the models it can use, and picks a fast, inexpensive one. A typical recipe costs a penny or less. Busy or rate-limited requests are retried automatically.
 
@@ -128,7 +129,7 @@ src/db.rs        storage (SQLite, PostgreSQL, MySQL) and migrations
 src/extract.rs   reading documents: PDF, Word (all eras), RTF, ODT, HTML, images
 src/web.rs       fetching web pages and their schema.org recipe data
 src/ai.rs        Ollama, the shared prompt and recipe format, and the no-AI parser
-src/cloud.rs     Google Gemini and Anthropic Claude
+src/cloud.rs     Google Gemini, Anthropic Claude, OpenAI ChatGPT and local OpenAI-style servers
 src/photos.rs    finding and cutting out the photos on a scanned page
 src/units.rs     ingredient parsing, unit conversion, shopping-list totals
 src/pdf.rs       PDF export

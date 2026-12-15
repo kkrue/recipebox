@@ -39,7 +39,7 @@ pub fn is_image(name: &str) -> bool {
 
 pub fn extract(name: &str, bytes: &[u8]) -> Result<Extracted> {
     let text = match ext_of(name).as_str() {
-        "pdf" => pdf_text(bytes)?,
+        "pdf" => join_spaced_digits(&pdf_text(bytes)?),
         "docx" => zipped_xml_text(bytes, "word/document.xml", &["w:p", "w:br", "w:cr"], &["w:t"], &["w:tab"])?,
         "odt" => zipped_xml_text(bytes, "content.xml", &["text:p", "text:h", "text:line-break"], &[], &["text:tab", "text:s"])?,
         "html" | "htm" => crate::web::html_to_text(&String::from_utf8_lossy(bytes)),
@@ -347,6 +347,41 @@ fn rtf_text(rtf: &str) -> String {
 }
 
 /// Collapse runs of spaces and blank lines.
+/// Some PDFs space out every digit ("4 0 0 ml", "1 3 .5 fl oz", "3 0 seconds").
+/// Join runs of single digits back together, and "3 .5" to "3.5".
+pub fn join_spaced_digits(text: &str) -> String {
+    text.lines()
+        .map(|line| {
+            let words: Vec<&str> = line.split(' ').collect();
+            let digit = |w: &str| w.len() == 1 && w.as_bytes()[0].is_ascii_digit();
+            let mut out: Vec<String> = Vec::new();
+            let mut i = 0;
+            while i < words.len() {
+                let w = words[i];
+                if digit(w) && i + 1 < words.len() && (digit(words[i + 1]) || words[i + 1].starts_with('.') && words[i + 1].len() > 1 && words[i + 1].as_bytes()[1].is_ascii_digit()) {
+                    let mut joined = w.to_string();
+                    let mut j = i + 1;
+                    while j < words.len() && digit(words[j]) {
+                        joined.push_str(words[j]);
+                        j += 1;
+                    }
+                    if j < words.len() && words[j].starts_with('.') && words[j].len() > 1 && words[j].as_bytes()[1].is_ascii_digit() {
+                        joined.push_str(words[j]);
+                        j += 1;
+                    }
+                    out.push(joined);
+                    i = j;
+                } else {
+                    out.push(w.to_string());
+                    i += 1;
+                }
+            }
+            out.join(" ")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 pub fn tidy(s: &str) -> String {
     let mut out = Vec::<String>::new();
     let mut blank = 0;
@@ -463,5 +498,19 @@ mod print_tests {
         let (same, none) = strip_print_marks("Pie crust\n2 cups flour\nSee https://x.org/tips for more\n");
         assert!(none.is_none());
         assert!(same.contains("See https://x.org/tips"));
+    }
+}
+
+#[cfg(test)]
+mod digit_tests {
+    #[test]
+    fn spaced_digits() {
+        let j = super::join_spaced_digits;
+        assert_eq!(j("4 0 0 ml ( 1 3 .5 fl oz) of cream"), "400 ml ( 13.5 fl oz) of cream");
+        assert_eq!(j("cook for 3 0 seconds"), "cook for 30 seconds");
+        assert_eq!(j("2 0 0 ml ( 6 .8 fl oz)"), "200 ml ( 6.8 fl oz)");
+        // Ordinary text is left alone.
+        assert_eq!(j("1 tbsp butter, 2 eggs and 3 cups"), "1 tbsp butter, 2 eggs and 3 cups");
+        assert_eq!(j("Step 1 .Start"), "Step 1 .Start");
     }
 }

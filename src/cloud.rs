@@ -16,6 +16,8 @@ use crate::model::Draft;
 pub enum Provider {
     Gemini,
     Claude,
+    /// OpenAI's ChatGPT models, through the same OpenAI-style API as Local.
+    OpenAI,
     /// Any local server with an OpenAI-style API: LM Studio, llama.cpp's
     /// llama-server, mlx-lm, vLLM, Jan...
     Local,
@@ -26,6 +28,7 @@ impl Provider {
         match s {
             "gemini" => Some(Self::Gemini),
             "claude" => Some(Self::Claude),
+            "openai" => Some(Self::OpenAI),
             "local" => Some(Self::Local),
             _ => None,
         }
@@ -34,6 +37,7 @@ impl Provider {
         match self {
             Self::Gemini => "Gemini",
             Self::Claude => "Claude",
+            Self::OpenAI => "ChatGPT",
             Self::Local => "Local server",
         }
     }
@@ -50,12 +54,14 @@ pub struct Cloud {
 
 const GEMINI_URL: &str = "https://generativelanguage.googleapis.com/v1beta";
 const CLAUDE_URL: &str = "https://api.anthropic.com/v1";
+const OPENAI_URL: &str = "https://api.openai.com/v1";
 
 /// The service address (overridable for testing).
 fn base(p: Provider) -> String {
     let (var, default) = match p {
         Provider::Gemini => ("RECIPEBOX_GEMINI_URL", GEMINI_URL),
         Provider::Claude => ("RECIPEBOX_CLAUDE_URL", CLAUDE_URL),
+        Provider::OpenAI => ("RECIPEBOX_OPENAI_URL", OPENAI_URL),
         Provider::Local => return String::new(), // set per Cloud, from Settings
     };
     std::env::var(var).ok().filter(|v| !v.is_empty()).unwrap_or_else(|| default.to_string())
@@ -67,7 +73,8 @@ impl Cloud {
         Self {
             provider,
             key: key.trim().to_string(),
-            url: String::new(),
+            // OpenAI talks the same API as local servers, at its own address.
+            url: if provider == Provider::OpenAI { base(Provider::OpenAI) } else { String::new() },
             http: reqwest::Client::builder().timeout(Duration::from_secs(900)).build().expect("http client"),
         }
     }
@@ -98,6 +105,18 @@ impl Cloud {
             bail!("No API key entered.");
         }
         match self.provider {
+            Provider::OpenAI => {
+                let v = self.send(self.local_req(self.http.get(format!("{}/models", self.url))), Duration::from_secs(15), 0).await?;
+                let mut names: Vec<String> = v["data"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m["id"].as_str().map(String::from))
+                    .filter(|n| openai_usable(n))
+                    .collect();
+                names.sort_by_key(|n| std::cmp::Reverse(openai_rank(n)));
+                Ok(names)
+            }
             Provider::Local => {
                 let v = self.send(self.local_req(self.http.get(format!("{}/models", self.url))), Duration::from_secs(10), 0).await?;
                 Ok(v["data"]
@@ -149,7 +168,7 @@ impl Cloud {
                 });
                 self.gemini(model, body).await?
             }
-            Provider::Local => {
+            Provider::Local | Provider::OpenAI => {
                 let msgs = json!([{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]);
                 self.local_chat(model, msgs, Some(ai::schema())).await?
             }
@@ -191,7 +210,7 @@ impl Cloud {
                 });
                 self.claude_message(body).await?
             }
-            Provider::Local => {
+            Provider::Local | Provider::OpenAI => {
                 let msgs = json!([{"role": "user", "content": [
                     {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}")}},
                     {"type": "text", "text": TRANSCRIBE}
@@ -246,13 +265,13 @@ impl Cloud {
         formats.push(Value::Null);
         let mut last_err = None;
         for f in formats {
-            let mut body = json!({
-                "model": model,
-                "messages": messages,
-                "temperature": 0.1,
-                "stream": false,
-                "chat_template_kwargs": {"enable_thinking": false}
-            });
+            let mut body = json!({"model": model, "messages": messages, "stream": false});
+            // Local servers: steady answers, thinking off. OpenAI refuses the
+            // thinking switch, and its newer models refuse a set temperature.
+            if self.provider == Provider::Local {
+                body["temperature"] = json!(0.1);
+                body["chat_template_kwargs"] = json!({"enable_thinking": false});
+            }
             if !f.is_null() {
                 body["response_format"] = f;
             }
@@ -261,7 +280,7 @@ impl Cloud {
                 Ok(v) => {
                     let text = v["choices"][0]["message"]["content"].as_str().unwrap_or("").to_string();
                     if text.trim().is_empty() {
-                        bail!("The local server gave no answer.");
+                        bail!("{} gave no answer.", if self.provider == Provider::Local { "The local server" } else { self.provider.name() });
                     }
                     return Ok(text);
                 }
@@ -374,6 +393,37 @@ fn wait_unit() -> Duration {
 
 /// Gemini models that make sense for reading recipes (not image, speech,
 /// embedding... models).
+/// ChatGPT models that can read recipes and photos: the "gpt-" chat models,
+/// not the audio, image, search or other special-purpose ones.
+fn openai_usable(n: &str) -> bool {
+    n.starts_with("gpt-")
+        && !["audio", "realtime", "search", "transcribe", "tts", "image", "embedding", "instruct", "codex", "oss", "chat-latest", "vision-preview"]
+            .iter()
+            .any(|w| n.contains(w))
+}
+
+/// Higher is a better default: the newest version first, and within it the
+/// low-cost "mini" model (plenty for recipes), then nano, standard, pro.
+/// Dated snapshots and previews come after the plain names.
+fn openai_rank(n: &str) -> i64 {
+    let rest = n.trim_start_matches("gpt-");
+    let version: i64 = rest
+        .split('-')
+        .next()
+        .and_then(|v| {
+            let v = v.trim_end_matches(|c: char| c.is_ascii_alphabetic());
+            let mut it = v.split('.');
+            let major = it.next()?.parse::<i64>().ok()?;
+            let minor = it.next().and_then(|m| m.parse::<i64>().ok()).unwrap_or(0);
+            Some(major * 100 + minor)
+        })
+        .unwrap_or(0);
+    let kind = if n.contains("-mini") { 4 } else if n.contains("-nano") { 3 } else if n.contains("-pro") { 1 } else { 2 };
+    let dated = n.split('-').any(|p| p.len() >= 4 && p.chars().all(|c| c.is_ascii_digit()));
+    let preview = n.contains("preview");
+    version * 100 + kind * 10 - if dated { 3 } else { 0 } - if preview { 5 } else { 0 }
+}
+
 fn gemini_usable(n: &str) -> bool {
     n.starts_with("gemini-")
         && !["image", "tts", "live", "audio", "embedding", "transcribe", "robotics", "omni", "translate", "computer-use", "banana"]
@@ -463,5 +513,44 @@ mod mock_tests {
         let e = Cloud::new(Provider::Claude, "nope").models().await.unwrap_err().to_string();
         println!("bad Claude key -> {e}");
         assert!(e.contains("isn't valid"));
+    }
+}
+
+#[cfg(test)]
+mod openai_tests {
+    use super::*;
+
+    #[test]
+    fn picks_a_sensible_model() {
+        let mut names: Vec<String> = ["gpt-4o-mini", "gpt-9.1", "gpt-9.1-mini", "gpt-9.1-mini-2026-10-01", "gpt-9.1-pro", "gpt-9-nano", "gpt-realtime", "gpt-image-2", "gpt-9.1-codex", "o5-mini"]
+            .iter()
+            .map(|s| s.to_string())
+            .filter(|n| openai_usable(n))
+            .collect();
+        names.sort_by_key(|n| std::cmp::Reverse(openai_rank(n)));
+        // Newest version's low-cost "mini" first; special-purpose models left out.
+        assert_eq!(names[0], "gpt-9.1-mini");
+        assert_eq!(names[1], "gpt-9.1-mini-2026-10-01");
+        assert!(!names.iter().any(|n| n.contains("realtime") || n.contains("image") || n.contains("codex") || n.starts_with("o5")));
+        assert_eq!(names.last().unwrap(), "gpt-4o-mini");
+    }
+
+    /// Against a stand-in for OpenAI's API (cargo test -- --ignored, with
+    /// openai_mock.py on :11601): no parameters OpenAI would refuse, the
+    /// schema asked for, photos as image_url, and a bad key explained.
+    #[tokio::test]
+    #[ignore]
+    async fn chatgpt_against_mock() {
+        std::env::set_var("RECIPEBOX_OPENAI_URL", "http://127.0.0.1:11601/v1");
+        let c = Cloud::new(Provider::OpenAI, "sk-GOOD");
+        let models = c.models().await.unwrap();
+        assert_eq!(models[0], "gpt-9.1-mini");
+        let d = c.structure(&models[0], "rhubarb crisp text", "x.txt").await.unwrap();
+        assert_eq!(d.title, "ChatGPT Rhubarb Crisp");
+        let t = c.transcribe_image(&models[0], b"\xff\xd8\xff\xe0 pretend jpeg").await.unwrap();
+        assert!(t.starts_with("Rhubarb Crisp"), "{t}");
+        let e = Cloud::new(Provider::OpenAI, "sk-BAD").models().await.unwrap_err().to_string();
+        println!("bad OpenAI key -> {e}");
+        assert!(e.to_lowercase().contains("key"));
     }
 }

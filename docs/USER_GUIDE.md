@@ -67,20 +67,21 @@ For people who run models in LM Studio, llama.cpp (llama-server), mlx-lm or a si
 - Most local servers need no **API key**; enter one only if yours asks for it.
 - Pick the **Model** from the list the server offers. To read photos and scans, choose a model that can see images.
 
-### Google Gemini or Anthropic Claude
+### Google Gemini, Anthropic Claude or OpenAI ChatGPT
 
 Online services for computers without Ollama, or when you want sharper reading of hard scans and handwriting. You need an **API key**, a password-like code from the provider:
 
 - **Google Gemini:** get a key at [aistudio.google.com/apikey](https://aistudio.google.com/apikey). Google offers a free tier with usage limits; it can be slow or busy at times, and Google may use what's sent on the free tier to improve its products. Linking a billing account removes those limits.
 - **Anthropic Claude:** get a key in the [Claude Console](https://platform.claude.com/) under API keys, and add some credit to the account.
+- **OpenAI ChatGPT:** get a key at [platform.openai.com/api-keys](https://platform.openai.com/api-keys), and add some credit to the account. A ChatGPT subscription (such as Plus) doesn't include API use; it's billed separately.
 
 Then, in **Settings → AI**:
 
-1. Choose **Google Gemini** or **Anthropic Claude**.
+1. Choose **Google Gemini**, **Anthropic Claude** or **OpenAI ChatGPT**.
 2. Paste your key and click **Save Key**. Recipe Box checks it right away and shows **Connected**, or says what's wrong.
 3. A model is picked for you (a fast, inexpensive one); you can choose another from the **Model** list.
 
-**What it costs.** Very little. A typical recipe costs around a penny or less; a photo or scan costs about twice that, since it's read and then organized. A hundred recipes typically cost about a dollar or less. Both providers show your usage and let you set a spending limit on their websites.
+**What it costs.** Very little. A typical recipe costs around a penny or less; a photo or scan costs about twice that, since it's read and then organized. A hundred recipes typically cost about a dollar or less. All three providers show your usage and let you set a spending limit on their websites.
 
 **If the service is busy,** Recipe Box waits and tries again on its own a few times before giving up. If it still can't get through, the recipe goes in with the built-in organizer and a note, and you can use **Re-run AI** later.
 
@@ -101,7 +102,7 @@ Then, in **Settings → AI**:
 - **Print** shows the print dialog for the recipe card. **With Photos** includes the main photo and the step-by-step photos; **Without Photos** saves ink. On Windows, the card goes to your PDF program's Print command, or opens in it to print from there.
 - **Export PDF** saves the same recipe card as a PDF file. **With Photos** includes the main photo and the step-by-step photos; **Without Photos** saves ink.
 - **Re-run AI** reads the recipe again (from the text it kept, or the web page). Photos and your source note are kept.
-- The **trash can** in the corner of the card deletes the recipe, after asking.
+- The **trash can** in the corner of the card deletes the recipe straight away. A note at the bottom of the window offers **Undo** for a few seconds. Deleted recipes go to the **Recycle Bin** (in the bar at the bottom of the window, when it isn't empty), where **Restore** brings one back. Anything in the Recycle Bin for 30 days is removed for good the next time Recipe Box starts, and **Empty Recycle Bin** removes everything in it now.
 - **Source** (shown at the bottom) is where the recipe came from: the web address, or "User-entered". You can change it in Edit, to "Mom's card box" for instance. It's never printed.
 
 ### Photos
@@ -154,7 +155,8 @@ When a new version of Recipe Box is out, it asks once when you open it: **Update
 
 - **Windows says "Windows protected your PC" when installing.** Recipe Box isn't signed with a paid Microsoft certificate, so Windows warns about it the first time. Click **More info**, then **Run anyway**.
 
-- **"AI: no text model" or "No AI".** Recipe Box can't reach a usable model. For Ollama, check that Ollama is running and that it can see its models (if they live on an external drive, the drive must be connected). For another AI server, check that it's running with a model loaded, and that the address in Settings is right. For Gemini or Claude, open Settings to see the message, and check the key and your internet connection.
+- **"AI: no text model" or "No AI".** Recipe Box can't reach a usable model. For Ollama, check that Ollama is running and that it can see its models (if they live on an external drive, the drive must be connected). For another AI server, check that it's running with a model loaded, and that the address in Settings is right. For Gemini, Claude or ChatGPT, open Settings to see the message, and check the key and your internet connection.
+- **Mac: "macOS may be blocking Recipe Box from your home network".** The first time Recipe Box connects to a database server on your network, macOS asks whether to allow it. Answer **Allow**; Recipe Box keeps trying for a while as you do. If you clicked Don't Allow, turn Recipe Box on in System Settings → Privacy & Security → Local Network.
 - **A recipe says it used the basic parser.** It went in while no AI was available. Fix the AI, then click **Re-run AI**.
 - **Failed.** Open the recipe to see why. Web sites that block Recipe Box can be added with their Print page instead (see "Adding recipes").
 - **The AI misread something.** Use **Edit**. For badly read scans, try a clearer scan, or a cloud AI, which reads hard pages better.

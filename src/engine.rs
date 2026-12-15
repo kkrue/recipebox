@@ -94,6 +94,7 @@ impl Engine {
             let c = self.cfg.lock().unwrap();
             match provider {
                 Provider::Gemini => ("gemini", c.gemini_key.clone()),
+                Provider::OpenAI => ("openai", c.openai_key.clone()),
                 Provider::Claude | Provider::Local => ("claude", c.claude_key.clone()),
             }
         };
@@ -103,6 +104,7 @@ impl Engine {
             let c = &mut *guard;
             let (slot, saved) = match provider {
                 Provider::Gemini => (&mut c.gemini_key, &mut c.gemini_key_saved),
+                Provider::OpenAI => (&mut c.openai_key, &mut c.openai_key_saved),
                 Provider::Claude | Provider::Local => (&mut c.claude_key, &mut c.claude_key_saved),
             };
             *slot = k.clone();
@@ -153,6 +155,14 @@ impl Engine {
                         c.claude_key_saved = !c.claude_key.is_empty();
                     }
                     if let Some(m) = model { c.claude_model = m.to_string(); }
+                }
+                "openai" => {
+                    if let Some(k) = key {
+                        crate::secrets::set("openai", k)?;
+                        c.openai_key = k.trim().to_string();
+                        c.openai_key_saved = !c.openai_key.is_empty();
+                    }
+                    if let Some(m) = model { c.openai_model = m.to_string(); }
                 }
                 "local" => {
                     if let Some(k) = key {
@@ -482,9 +492,11 @@ impl Engine {
             new.database_url = cfg.database_url.clone();
             new.gemini_key = std::mem::take(&mut cfg.gemini_key);
             new.claude_key = std::mem::take(&mut cfg.claude_key);
+            new.openai_key = std::mem::take(&mut cfg.openai_key);
             new.local_key = std::mem::take(&mut cfg.local_key);
             new.gemini_key_saved = cfg.gemini_key_saved;
             new.claude_key_saved = cfg.claude_key_saved;
+            new.openai_key_saved = cfg.openai_key_saved;
             new.local_key_saved = cfg.local_key_saved;
             *cfg = new;
             cfg.save()?;
@@ -507,6 +519,7 @@ impl Engine {
             let want = match cloud.provider {
                 Provider::Gemini => c.gemini_model,
                 Provider::Claude => c.claude_model,
+                Provider::OpenAI => c.openai_model,
                 Provider::Local => c.local_model,
             };
             let res = cloud.models().await;
@@ -670,6 +683,15 @@ impl Engine {
     // ---------- the worker ----------
 
     /// Process the queue forever. Call once at startup.
+    /// Recipes in the recycle bin for more than 30 days go for good (checked
+    /// at start-up; nothing runs in the background for it).
+    pub async fn empty_old_deleted(&self) {
+        let cutoff = (chrono::Local::now() - chrono::Duration::days(30)).format("%Y-%m-%d %H:%M:%S").to_string();
+        if let Err(e) = self.db.purge_deleted(Some(&cutoff)).await {
+            eprintln!("emptying the recycle bin failed: {e}");
+        }
+    }
+
     pub fn start_worker(self: &Arc<Self>) {
         let eng = self.clone();
         self.rt.spawn(async move {
@@ -715,18 +737,32 @@ impl Engine {
         let mut page: Option<Vec<u8>> = None;
         // The web page a printed PDF came from, read off its footer.
         let mut found_source: Option<String> = None;
+        // A file to read: dropped in, or what a web address turned out to be.
+        let mut file: Option<(Vec<u8>, String)> = None;
         let text = if !item.raw_text.trim().is_empty() {
             // Re-run AI, or pasted text: the text is already here.
             item.raw_text.clone()
         } else if item.origin == "web" {
-            let page = web::fetch(&item.source_url).await?;
-            if let Some(u) = &page.image_url {
-                photo = web::fetch_bytes(u).await.ok();
+            match web::fetch(&item.source_url).await? {
+                web::Fetched::Page(page) => {
+                    if let Some(u) = &page.image_url {
+                        photo = web::fetch_bytes(u).await.ok();
+                    }
+                    page.text
+                }
+                // The address was a PDF or a picture (a "Print recipe" link, say):
+                // read it like a dropped file.
+                web::Fetched::File { bytes, name } => {
+                    file = Some((bytes, name));
+                    String::new()
+                }
             }
-            page.text
         } else {
             let bytes = item.original.clone().ok_or_else(|| anyhow!("The original file is missing."))?;
-            let name = item.original_name.clone();
+            file = Some((bytes, item.original_name.clone()));
+            String::new()
+        };
+        let text = if let Some((bytes, name)) = file {
             // Photos inside a PDF (e.g. a recipe page saved from a browser).
             let is_pdf = extract::ext_of(&name) == "pdf";
             let pdf_photos = if is_pdf {
@@ -767,6 +803,8 @@ impl Engine {
                     self.read_image(&jpg).await?
                 }
             }
+        } else {
+            text
         };
 
         let (draft, parsed_by, warning) = self.structure(&text, &item.original_name).await;

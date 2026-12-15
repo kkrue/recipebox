@@ -300,7 +300,11 @@ pub struct App {
     settings: Option<SettingsForm>,
     /// The Help window: open, and the section to scroll to.
     help: Option<Option<String>>,
-    confirm_delete: Option<(i64, String)>,
+    /// The recipe just deleted, for the Undo in its notification.
+    undo: Option<(i64, String, Instant)>,
+    /// The recycle bin: how many are in it, and its window's list while open.
+    bin_count: usize,
+    bin: Option<Vec<(i64, String, String)>>,
     drop_choice: Option<Vec<PathBuf>>,
     /// Things held back for a "might be a duplicate" confirmation: (item, existing title).
     dupes: Vec<(Incoming, String)>,
@@ -353,7 +357,9 @@ impl App {
             pending_image: None,
             settings: None,
             help: None,
-            confirm_delete: None,
+            undo: None,
+            bin_count: 0,
+            bin: None,
             drop_choice: None,
             dupes: Vec::new(),
             lightbox: None,
@@ -463,11 +469,13 @@ impl App {
             let queue = eng.db.queue_count().await?;
             let plans = eng.db.plans().await?;
             let shop = eng.db.shopping().await?;
-            anyhow::Ok((list, cats, cuis, total, queue, plans, shop))
+            let bin = eng.db.deleted().await?.len();
+            anyhow::Ok((list, cats, cuis, total, queue, plans, shop, bin))
         });
         match res {
-            Ok((list, cats, cuis, total, queue, plans, shop)) => {
+            Ok((list, cats, cuis, total, queue, plans, shop, bin)) => {
                 self.shop = shop;
+                self.bin_count = bin;
                 if self.plan.is_some_and(|p| !plans.iter().any(|x| x.0 == p)) {
                     self.plan = None;
                 }
@@ -695,6 +703,123 @@ impl App {
         self.toast("Settings imported. The database from that computer is filled in under Recipe database: add its password if it has one, then click Switch.", false);
     }
 
+    /// Delete at once (into the recycle bin), with an Undo in the notification.
+    fn delete_recipe(&mut self, id: i64, title: &str) {
+        let eng = self.eng.clone();
+        if let Err(e) = self.block(async move { eng.db.delete(id).await }) {
+            return self.toast(format!("Couldn't delete: {e}"), true);
+        }
+        if self.selected == Some(id) {
+            self.selected = None;
+            self.recipe = None;
+        }
+        self.toast = None;
+        self.undo = Some((id, title.to_string(), Instant::now()));
+        self.eng.changed();
+    }
+
+    fn restore_recipe(&mut self, id: i64) {
+        let eng = self.eng.clone();
+        match self.block(async move { eng.db.restore(id).await }) {
+            Ok(()) => {
+                self.eng.changed();
+                self.open(id);
+            }
+            Err(e) => self.toast(format!("Couldn't restore: {e}"), true),
+        }
+    }
+
+    /// "Deleted …  Undo", for a few seconds after a delete.
+    fn undo_notice(&mut self, ctx: &egui::Context) {
+        let Some((id, title, at)) = self.undo.clone() else { return };
+        if at.elapsed() > Duration::from_secs(8) {
+            self.undo = None;
+            return;
+        }
+        let mut undo = false;
+        egui::Area::new(egui::Id::new("undo-notice")).anchor(Align2::CENTER_BOTTOM, [0.0, -40.0]).order(egui::Order::Foreground).show(ctx, |ui| {
+            Frame::new().fill(INK).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(16, 8)).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let short: String = title.chars().take(50).collect();
+                    ui.label(RichText::new(format!("Deleted \u{201c}{short}\u{201d}")).color(Color32::WHITE).size(14.0));
+                    ui.add_space(10.0);
+                    undo = ui.add(egui::Button::new(RichText::new("Undo").color(Color32::WHITE).strong()).fill(BROWN)).clicked();
+                });
+            });
+        });
+        if undo {
+            self.undo = None;
+            self.restore_recipe(id);
+        }
+        ctx.request_repaint_after(Duration::from_millis(250));
+    }
+
+    fn open_bin(&mut self) {
+        let eng = self.eng.clone();
+        self.bin = Some(self.block(async move { eng.db.deleted().await }).unwrap_or_default());
+    }
+
+    /// The recycle bin: restore, or empty it. Recipes leave it on their own
+    /// after 30 days.
+    fn bin_window(&mut self, ctx: &egui::Context) {
+        let items = self.bin.clone().unwrap_or_default();
+        let mut open = true;
+        let mut restore = None;
+        let mut empty = false;
+        egui::Window::new("Recycle Bin")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(460.0)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Deleted recipes stay here for 30 days, then go for good.").size(12.5).color(MUTED));
+                ui.add_space(6.0);
+                if items.is_empty() {
+                    ui.label(RichText::new("The recycle bin is empty.").color(MUTED));
+                }
+                egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                    for (id, title, at) in &items {
+                        ui.horizontal(|ui| {
+                            ui.set_min_width(440.0);
+                            ui.vertical(|ui| {
+                                ui.label(RichText::new(title).color(INK));
+                                ui.label(RichText::new(bin_age(at)).size(12.0).color(MUTED));
+                            });
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Restore").clicked() {
+                                    restore = Some(*id);
+                                }
+                            });
+                        });
+                        ui.separator();
+                    }
+                });
+                if !items.is_empty() {
+                    ui.add_space(4.0);
+                    empty = ui.button("Empty Recycle Bin").on_hover_text("Delete everything here for good, now").clicked();
+                }
+            });
+        if let Some(id) = restore {
+            self.bin = None;
+            self.restore_recipe(id);
+            return;
+        }
+        if empty {
+            let eng = self.eng.clone();
+            match self.block(async move { eng.db.purge_deleted(None).await }) {
+                Ok(n) => self.toast(format!("Emptied the recycle bin ({n} recipe{})", if n == 1 { "" } else { "s" }), false),
+                Err(e) => self.toast(format!("Couldn't empty the recycle bin: {e}"), true),
+            }
+            self.eng.changed();
+            self.bin = None;
+            return;
+        }
+        if !open || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.bin = None;
+        }
+    }
+
     fn open_settings(&mut self) {
         let st = self.eng.ai_status.lock().unwrap().clone();
         self.settings = Some(SettingsForm::new(&self.eng.cfg(), st.model, st.vision_model));
@@ -910,6 +1035,7 @@ impl App {
         let no_key = match st.provider {
             Some(crate::cloud::Provider::Gemini) => cfg.gemini_key.is_empty() && !cfg.gemini_key_saved,
             Some(crate::cloud::Provider::Claude) => cfg.claude_key.is_empty() && !cfg.claude_key_saved,
+            Some(crate::cloud::Provider::OpenAI) => cfg.openai_key.is_empty() && !cfg.openai_key_saved,
             Some(crate::cloud::Provider::Local) => false,
             None => false,
         };
@@ -1354,7 +1480,7 @@ impl App {
                         ui.painter().rect_filled(at, CornerRadius::same(6), Color32::from_rgba_unmultiplied(160, 60, 40, 22));
                     }
                     if trash.clicked() {
-                        self.confirm_delete = Some((r.id, r.draft.title.clone()));
+                        self.delete_recipe(r.id, &r.draft.title);
                     }
                     ui.add_space(30.0);
                 });
@@ -1393,7 +1519,7 @@ impl App {
                     let _ = self.block(async move { eng.requeue(id).await });
                 }
                 if del {
-                    self.confirm_delete = Some((r.id, r.draft.title.clone()));
+                    self.delete_recipe(r.id, &r.draft.title);
                 }
                 ui.add_space(12.0);
             }
@@ -2273,32 +2399,8 @@ impl App {
             }
         }
 
-        if let Some((id, title)) = self.confirm_delete.clone() {
-            let mut close = false;
-            modal(ctx, "Delete recipe?", |ui| {
-                ui.label(format!("Delete \"{title}\" and its photos? This can't be undone."));
-                ui.add_space(8.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui.add(egui::Button::new(RichText::new("Delete").color(Color32::WHITE)).fill(ERR)).clicked() {
-                            let eng = self.eng.clone();
-                            let _ = self.eng.rt.block_on(async move { eng.db.delete(id).await });
-                            self.eng.changed();
-                            if self.selected == Some(id) {
-                                self.selected = None;
-                                self.recipe = None;
-                            }
-                            close = true;
-                        }
-                        if ui.button("Cancel").clicked() {
-                            close = true;
-                        }
-                    });
-                });
-            });
-            if close || ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.confirm_delete = None;
-            }
+        if self.bin.is_some() {
+            self.bin_window(ctx);
         }
 
         if let Some(paths) = self.drop_choice.clone() {
@@ -2522,6 +2624,7 @@ impl App {
                     ui.radio_value(&mut f.provider, "ollama".to_string(), "Ollama on this computer (free, nothing leaves your computer)");
                     ui.radio_value(&mut f.provider, "gemini".to_string(), "Google Gemini (online; needs an API key, small cost per recipe)");
                     ui.radio_value(&mut f.provider, "claude".to_string(), "Anthropic Claude (online; needs an API key, small cost per recipe)");
+                    ui.radio_value(&mut f.provider, "openai".to_string(), "OpenAI ChatGPT (online; needs an API key, small cost per recipe)");
                     ui.radio_value(&mut f.provider, "local".to_string(), "Another AI server (LM Studio, llama.cpp, MLX…, using the OpenAI-style API)");
                     if f.provider != before {
                         f.key_input.clear();
@@ -2607,8 +2710,11 @@ impl App {
                         );
                     } else {
                         let gemini = f.provider == "gemini";
-                        let name = if gemini { "Gemini" } else { "Claude" };
-                        let saved = if gemini { !cfg.gemini_key.is_empty() || cfg.gemini_key_saved } else { !cfg.claude_key.is_empty() || cfg.claude_key_saved };
+                        let (name, saved) = match f.provider.as_str() {
+                            "gemini" => ("Gemini", !cfg.gemini_key.is_empty() || cfg.gemini_key_saved),
+                            "openai" => ("ChatGPT", !cfg.openai_key.is_empty() || cfg.openai_key_saved),
+                            _ => ("Claude", !cfg.claude_key.is_empty() || cfg.claude_key_saved),
+                        };
                         let same = st.provider.map(|p| p.name() == name).unwrap_or(false);
                         if !saved {
                             ui.label(RichText::new(format!("Enter your {name} API key to start.")).color(WARN));
@@ -2656,6 +2762,12 @@ impl App {
                             ui.horizontal(|ui| {
                                 ui.label(RichText::new("Get a key at").size(12.0).color(MUTED));
                                 ui.hyperlink_to(RichText::new("aistudio.google.com/apikey").size(12.0), "https://aistudio.google.com/apikey");
+                            });
+                        } else if f.provider == "openai" {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("Get a key at").size(12.0).color(MUTED));
+                                ui.hyperlink_to(RichText::new("platform.openai.com/api-keys").size(12.0), "https://platform.openai.com/api-keys");
+                                ui.label(RichText::new("and add credit to the account (a ChatGPT subscription doesn't include it).").size(12.0).color(MUTED));
                             });
                         } else {
                             ui.label(RichText::new("Get a key in the Claude Console (API keys), and add credit to the account.").size(12.0).color(MUTED));
@@ -2851,9 +2963,10 @@ impl App {
             let tx = self.tx.clone();
             self.eng.rt.spawn(async move {
                 let res: anyhow::Result<String> = async {
-                    let target = tokio::time::timeout(Duration::from_secs(15), crate::db::Db::connect(&url))
+                    // Long enough to answer macOS's "allow local network" question.
+                    let target = tokio::time::timeout(Duration::from_secs(60), crate::db::Db::connect(&url))
                         .await
-                        .map_err(|_| anyhow::anyhow!("No answer from the server after 15 seconds."))??;
+                        .map_err(|_| anyhow::anyhow!("No answer from the server after a minute."))??;
                     let there = target.all_ids().await?.len();
                     if !switch {
                         return Ok(format!("Connected. That database has {there} recipe{}.", if there == 1 { "" } else { "s" }));
@@ -2957,6 +3070,13 @@ impl App {
             }
             ui.label(RichText::new("·").size(12.5).color(MUTED));
             self.ai_status(ui);
+            if self.bin_count > 0 {
+                ui.label(RichText::new("·").size(12.5).color(MUTED));
+                let link = ui.add(egui::Label::new(RichText::new(format!("🗑 Recycle Bin ({})", self.bin_count)).size(12.5).color(BROWN)).sense(Sense::click()));
+                if link.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+                    self.open_bin();
+                }
+            }
         });
     }
 }
@@ -3099,6 +3219,7 @@ impl eframe::App for App {
                 ctx.request_repaint_after(Duration::from_millis(250));
             }
         }
+        self.undo_notice(ctx);
     }
 }
 
@@ -3877,4 +3998,17 @@ impl App {
             Err(e) => self.toast(format!("Couldn't save: {e}"), true),
         }
     }
+}
+
+/// "Deleted today · 30 days left" for the recycle bin.
+fn bin_age(deleted_at: &str) -> String {
+    let Ok(t) = chrono::NaiveDateTime::parse_from_str(deleted_at, "%Y-%m-%d %H:%M:%S") else { return String::new() };
+    let days = (chrono::Local::now().naive_local() - t).num_days().max(0);
+    let when = match days {
+        0 => "Deleted today".to_string(),
+        1 => "Deleted yesterday".to_string(),
+        d => format!("Deleted {d} days ago"),
+    };
+    let left = (30 - days).max(0);
+    format!("{when} \u{b7} {left} day{} left", if left == 1 { "" } else { "s" })
 }

@@ -133,6 +133,7 @@ fn main() {
         }
     };
     let eng = engine::Engine::new(db, cfg, rt.handle().clone());
+    rt.block_on(eng.empty_old_deleted());
     eng.start_worker();
     eng.start_ai_monitor();
 
@@ -171,7 +172,9 @@ fn cli(args: &[String]) -> anyhow::Result<String> {
             "--add" => {
                 eng.refresh_ai_status().await;
                 eng.start_worker();
-                let id = eng.add_file(&arg(2)?).await?;
+                let what = arg(2)?;
+                let s = what.to_string_lossy().to_string();
+                let id = if s.starts_with("http://") || s.starts_with("https://") { eng.add_url(&s).await? } else { eng.add_file(&what).await? };
                 loop {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     let r = eng.db.get(id).await?.ok_or_else(|| anyhow!("recipe vanished"))?;

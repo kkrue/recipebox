@@ -23,7 +23,13 @@ pub fn client() -> reqwest::Client {
         .expect("http client")
 }
 
-pub async fn fetch(url: &str) -> Result<WebPage> {
+/// What a web address held: a page, or a file such as a PDF or a picture.
+pub enum Fetched {
+    Page(WebPage),
+    File { bytes: Vec<u8>, name: String },
+}
+
+pub async fn fetch(url: &str) -> Result<Fetched> {
     let url = url.trim();
     if !(url.starts_with("http://") || url.starts_with("https://")) {
         bail!("That doesn't look like a web address (needs http:// or https://).");
@@ -32,8 +38,71 @@ pub async fn fetch(url: &str) -> Result<WebPage> {
     if !resp.status().is_success() {
         bail!("The site answered {} — it may block automated readers.", resp.status());
     }
-    let html = resp.text().await?;
-    Ok(parse_page(&html, url))
+    let final_url = resp.url().clone();
+    let ctype = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_lowercase();
+    let bytes = resp.bytes().await?.to_vec();
+    if let Some(ext) = file_kind(&ctype, &bytes) {
+        return Ok(Fetched::File { name: file_name(&final_url, ext), bytes });
+    }
+    Ok(Fetched::Page(parse_page(&String::from_utf8_lossy(&bytes), url)))
+}
+
+/// The file type when a download isn't a web page: by its first bytes, then
+/// by what the server says it is.
+fn file_kind(ctype: &str, bytes: &[u8]) -> Option<&'static str> {
+    let magic: &[(&[u8], &str)] = &[(b"%PDF", "pdf"), (b"\xFF\xD8\xFF", "jpg"), (b"\x89PNG", "png"), (b"GIF8", "gif")];
+    if let Some((_, ext)) = magic.iter().find(|(m, _)| bytes.starts_with(m)) {
+        return Some(ext);
+    }
+    if bytes.len() > 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    match ctype.split(';').next().unwrap_or("").trim() {
+        "application/pdf" => Some("pdf"),
+        "image/jpeg" => Some("jpg"),
+        "image/png" => Some("png"),
+        "image/webp" => Some("webp"),
+        "image/heic" => Some("heic"),
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => Some("docx"),
+        "text/plain" => Some("txt"),
+        _ => None,
+    }
+}
+
+/// A sensible file name from the address ("Poulet+au+Vinaigre.pdf" → "Poulet au Vinaigre.pdf").
+fn file_name(url: &reqwest::Url, ext: &str) -> String {
+    let last = url.path_segments().and_then(|mut s| s.next_back()).unwrap_or("").replace('+', " ");
+    let mut name = percent_decode(&last).trim().to_string();
+    if name.is_empty() {
+        name = "download".into();
+    }
+    if !name.to_lowercase().ends_with(&format!(".{ext}")) {
+        name = format!("{name}.{ext}");
+    }
+    name
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub async fn fetch_bytes(url: &str) -> Result<Vec<u8>> {
@@ -255,4 +324,24 @@ fn recipe_json_to_text(r: &Value) -> String {
 
 fn absolutize(u: &str, base: &str) -> String {
     reqwest::Url::parse(base).and_then(|b| b.join(u)).map(|x| x.to_string()).unwrap_or_else(|_| u.to_string())
+}
+
+
+#[cfg(test)]
+mod fetch_tests {
+    use super::*;
+
+    #[test]
+    fn files_are_recognised() {
+        assert_eq!(file_kind("text/html; charset=utf-8", b"<!DOCTYPE html>"), None);
+        assert_eq!(file_kind("application/octet-stream", b"%PDF-1.4 ..."), Some("pdf"));
+        assert_eq!(file_kind("application/pdf", b"xx"), Some("pdf"));
+        assert_eq!(file_kind("", b"\xFF\xD8\xFF\xE0"), Some("jpg"));
+        let u = reqwest::Url::parse("https://static1.squarespace.com/static/x/t/y/1644818253333/Poulet+au+Vinaigre.pdf").unwrap();
+        assert_eq!(file_name(&u, "pdf"), "Poulet au Vinaigre.pdf");
+        let u = reqwest::Url::parse("https://example.com/files/").unwrap();
+        assert_eq!(file_name(&u, "pdf"), "download.pdf");
+        let u = reqwest::Url::parse("https://example.com/Cr%C3%AApes").unwrap();
+        assert_eq!(file_name(&u, "jpg"), "Crêpes.jpg");
+    }
 }
