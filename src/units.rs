@@ -813,6 +813,9 @@ pub fn add_quantities(a: &str, b: &str, liquid: bool) -> String {
     if b.is_empty() {
         return a.to_string();
     }
+    if b.contains(" + ") {
+        return b.split(" + ").fold(a.to_string(), |sum, part| add_quantities(&sum, part, liquid));
+    }
     let Some((bv, bu)) = parse_amount(b) else { return format!("{a} + {b}") };
     let mut parts: Vec<String> = a.split(" + ").map(|p| p.to_string()).collect();
     for part in parts.iter_mut() {

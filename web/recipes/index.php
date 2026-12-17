@@ -16,7 +16,7 @@ if (!has_tables()) {
     exit;
 }
 
-$where = ["r.status = 'ready'"];
+$where = ["r.status = 'ready'", stub_sql() . ' = 0']; // stubs show only in their groups
 $args = [];
 if ($q !== '') {
     // Every word must appear somewhere (title, ingredients, steps, notes, tags...).
@@ -33,7 +33,7 @@ if ($cui !== '') {
     $where[] = 'r.cuisine = :cui';
     $args['cui'] = $cui;
 }
-$sql = "SELECT r.id, r.title, r.description, r.category, r.cuisine, r.ingredients,
+$sql = "SELECT r.id, r.title, r.description, r.category, r.cuisine, r.ingredients, 0 AS stub,
         (SELECT p.id FROM photos p WHERE p.recipe_id = r.id ORDER BY p.is_cover DESC, p.step DESC, p.id LIMIT 1) AS photo
         FROM recipes r WHERE " . implode(' AND ', $where) . ' ORDER BY lower(r.title)';
 $st = db()->prepare($sql);
@@ -41,7 +41,7 @@ $st->execute($args);
 $recipes = $st->fetchAll();
 
 // Filter chips: only categories and cuisines that have recipes.
-$facet = fn(string $col) => db()->query("SELECT $col AS v, count(*) AS n FROM recipes WHERE status = 'ready' AND $col <> '' GROUP BY $col ORDER BY lower($col)")->fetchAll();
+$facet = fn(string $col) => db()->query("SELECT $col AS v, count(*) AS n FROM recipes r WHERE status = 'ready' AND " . stub_sql() . " = 0 AND $col <> '' GROUP BY $col ORDER BY lower($col)")->fetchAll();
 $cats = $facet('category');
 $cuis = $facet('cuisine');
 
@@ -75,22 +75,7 @@ if (!$recipes && $q === '' && $cat === '' && $cui === '') {
 } elseif (!$recipes) {
     echo '<div class="empty"><p>Nothing found.</p><p><a href="./">Show all recipes</a></p></div>';
 } else {
-    echo '<ul class="cards">';
-    foreach ($recipes as $r) {
-        $img = $r['photo'] ? '<img src="photo.php?id=' . (int) $r['photo'] . '" alt="" loading="lazy">' : '<div class="noimg" aria-hidden="true">' . h(mb_first($r['title'])) . '</div>';
-        $sub = implode(' · ', array_filter([$r['category'], $r['cuisine']]));
-        echo '<li><a href="recipe.php?id=' . (int) $r['id'] . '">' . $img
-            . '<div class="text"><h2>' . h($r['title']) . '</h2>'
-            . ($sub !== '' ? '<p class="sub">' . h($sub) . '</p>' : '')
-            . '<p class="ingr">' . h(ingredient_names($r['ingredients'])) . '</p></div></a></li>';
-    }
-    echo '</ul>';
+    echo recipe_cards($recipes);
 }
 echo '</main>';
 page_bottom();
-
-/** First letter of a title, for cards without a photo. */
-function mb_first(string $s): string
-{
-    return preg_match('/\p{L}/u', $s, $m) ? $m[0] : '·';
-}

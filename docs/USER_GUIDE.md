@@ -6,19 +6,21 @@ The idea is simple: **Recipe Box does the work, and you fix what it gets wrong.*
 
 ## Adding recipes
 
-There are five ways in. Use whichever is handiest:
+Drop things on the window, or use the **Actions** menu at the top:
 
 - **Drop files** anywhere on the window. Word (.doc and .docx), PDF, RTF, plain text, web pages saved as HTML, OpenDocument, and photos (JPEG, PNG, WebP) all work. Drop as many as you like at once.
 - **Add Files…** opens a file picker, for the same kinds of files.
-- **Paste a web address** in the box at the top and click **Add URL**. Recipe Box reads the recipe from the page and brings in its photo. With a web address copied, you can also just press Command-V (Ctrl-V on Windows) anywhere in the window. Right-clicking the box (or any text box in Recipe Box) gives Cut, Copy, Paste and Select All.
+- **Add URL** adds the recipe at the web address you've copied, with its photo. Copy the address in your browser first; until there's one on the clipboard, **Add URL** is grayed out. You can also just press Command-V (Ctrl-V on Windows) anywhere in the window. (Right-clicking any text box in Recipe Box gives Cut, Copy, Paste and Select All.)
 - **Paste Recipe…** opens a box where you can paste recipe text copied from anywhere: an email, a web page, a document.
 - **New Recipe** is for typing one in yourself (see below).
+- **Import…** brings in recipes that someone exported from their Recipe Box (see "Exchanging recipes").
 
 Adding is instant. Each new recipe shows **Processing…** while it's being read, and you can keep adding more or browse in the meantime.
 
 **Typing in a recipe.** **New Recipe** opens a short form:
 
-- **Title.**
+- **Title.** If it looks like a recipe you already have, a note says so as you type. It's only a warning.
+- **Recipe Stub:** check this for a recipe you know by heart and don't need to write out (see "Recipe stubs").
 - **Details:** anything you want in the tan box under the title, written any way you like: oven temperature, times, how much it makes. It's always kept there. The AI also adds any it finds in the recipe, so this can be left empty.
 - **Photos:** add them with **+ Add Photos…**, drop pictures on the form, or copy a picture and click **Paste Photo**. The first one is the main photo.
 - **Ingredients:** one per line. A line starting with **#** is a group heading, such as *# Frosting*.
@@ -26,7 +28,9 @@ Adding is instant. Each new recipe shows **Processing…** while it's being read
 - **Step photos:** put the cursor at the end of a step and add a photo with **+ Step Photo…** or **Paste Step Photo**, or right-click in the instructions and choose **Paste**. A marker like **[Photo 1]** appears where it goes, and the photo shows under that step. You can move a marker to another step, or remove a photo with its ×.
 - **Notes.**
 
-**Save** adds the recipe straight away, as you typed it. If an AI is set up, it then reads the recipe the same way it reads a dropped document and tidies it up: it fills in the tan box, a category, cuisine and description, and the usual step layout. Everything you put under Details stays in the tan box, step photos stay with their steps, and if you start editing the recipe before the AI finishes, your edits are kept.
+**Save** adds the recipe straight away, as you typed it, and puts it in line for the AI. The AI reads the recipe the same way it reads a dropped document and tidies it up: it fills in the tan box, a category, cuisine and description, and the usual step layout. Everything you put under Details stays in the tan box, step photos stay with their steps, and if you start editing the recipe before the AI finishes, your edits are kept. If the AI can't do it, the recipe stays as you typed it, with a note saying why.
+
+**Recipe stubs.** A stub is a recipe that's incomplete on purpose: often just a title, so you can put it in a group when planning the week. You can add ingredients if you want them in the group's list. The AI leaves stubs alone, though **Re-run AI** still works. A stub's title is in *italics*. Stubs are hidden from the recipe list and searches unless you check **Include stubs** beside the search box, but they always show in their groups. To turn one into a full recipe, use **Edit**, fill it in and uncheck **Recipe Stub**.
 
 **Possible duplicates.** If something you add looks like a recipe you already have (the same file, the same web address, or nearly the same text), Recipe Box asks before adding it. Choose **Add Anyway** or **Don't Add**. If a duplicate only shows up once the recipe has been read, the recipe gets a note saying which one it might duplicate, and you can delete either one.
 
@@ -100,8 +104,8 @@ Then, in **Settings → AI**:
 - **Category** and **Cuisine** at the bottom of the recipe are menus: click one to change it.
 - **Add to Group** puts the recipe in a group (see below).
 - **Print** shows the print dialog for the recipe card. **With Photos** includes the main photo and the step-by-step photos; **Without Photos** saves ink. On Windows, the card goes to your PDF program's Print command, or opens in it to print from there.
-- **Export PDF** saves the same recipe card as a PDF file. **With Photos** includes the main photo and the step-by-step photos; **Without Photos** saves ink.
-- **Re-run AI** reads the recipe again (from the text it kept, or the web page). Photos and your source note are kept.
+- **Export** saves the same recipe card as a PDF file. **PDF With Photos** includes the main photo and the step-by-step photos; **PDF Without Photos** saves ink. **Export Recipe…** saves the recipe itself, to import into another Recipe Box (see "Exchanging recipes").
+- **Re-run AI** reads the recipe again (from the text it kept, or the web page; for one you typed in, from the recipe as it is now). Photos and your source note are kept. If the AI can't do it, the recipe stays as it was, with a note you can dismiss.
 - The **trash can** in the corner of the card deletes the recipe straight away. A note at the bottom of the window offers **Undo** for a few seconds. Deleted recipes go to the **Recycle Bin** (in the bar at the bottom of the window, when it isn't empty), where **Restore** brings one back. Anything in the Recycle Bin for 30 days is removed for good the next time Recipe Box starts, and **Empty Recycle Bin** removes everything in it now.
 - **Source** (shown at the bottom) is where the recipe came from: the web address, or "User-entered". You can change it in Edit, to "Mom's card box" for instance. It's never printed.
 
@@ -113,13 +117,21 @@ Then, in **Settings → AI**:
 
 ## Groups and the shopping list
 
-**Groups** collect recipes for a meal, a holiday or a week's cooking. Click **+ New** under Groups in the sidebar, then add recipes with **Add to Group** on a recipe, by right-clicking a recipe in the list, or by dragging a recipe onto the group's name. A group shows its **Ingredient list**: every ingredient once, sorted, with the recipes that use it and the total amount, in Metric or US. **Print**, **Copy List** and **Export PDF** take it elsewhere.
+**Groups** collect recipes for a meal, a holiday or a week's cooking. Click **+ New** under Groups in the sidebar, then add recipes with **Add to Group** on a recipe, by right-clicking a recipe in the list, or by dragging a recipe onto the group's name. The same recipe can be in several groups.
 
-The **Shopping list** is a single list for your next trip to the store. Right-click any ingredient, in a recipe or in a group's ingredient list, and choose **Add to the shopping list** (or **Add another** if it's already there; amounts are added together where they can be). On the shopping list you can change amounts, remove items with ×, **Clear List**, and **Print** it with checkboxes.
+Click a group to see its recipes. To take one out of the group, right-click it and choose **Remove from Group** (the recipe itself isn't deleted). Switch to **Ingredients** for every ingredient once, sorted, with the recipes that use it and the total amount, in Metric or US. Check the ones you need and click **Add to Shopping List**. Ones marked *on the list* are there already; adding them again adds to the amount. **Print**, **Copy List** and **Export PDF** take the ingredient list elsewhere.
 
-## Sharing recipes with someone else
+The **Shopping list** is a single list for your next trip to the store. Right-click any ingredient, in a recipe or in a group's ingredient list, and choose **Add to the shopping list** (or **Add another** if it's already there; amounts are added together where they can be). On the shopping list you can change amounts, remove items with ×, drag one item onto another to combine them (caster sugar onto sugar, say: the amounts are added and the name you dropped it on is kept), **Clear List**, and **Print** it with checkboxes.
 
-Recipe files let you move recipes between computers, for example to help someone whose computer has no AI:
+## Exchanging recipes
+
+To give someone a recipe, open it and choose **Export → Export Recipe…**. For several, switch to **List**, check the boxes in the **Export** column (they stay checked while you search), then choose **Actions → Export Recipes…**. Either way you get a zip file with the recipes and their photos. Send it however you like.
+
+To bring one in, choose **Actions → Import…**, or drop the zip on the window. If a recipe looks like one you already have, Recipe Box asks before adding it, and it never replaces yours.
+
+## Moving a whole recipe box
+
+Recipe files let you move all your recipes between computers, for example to help someone whose computer has no AI:
 
 1. On their computer: **Settings → Recipe files → Export All Recipes…** saves `recipebox.export`. Send it to the person with the AI.
 2. On the computer with the AI: **Process Recipes for Someone…** opens that file, reads every recipe that needs the AI (including photos of recipe cards), and saves `recipebox.import`.
@@ -158,5 +170,5 @@ When a new version of Recipe Box is out, it asks once when you open it: **Update
 - **"AI: no text model" or "No AI".** Recipe Box can't reach a usable model. For Ollama, check that Ollama is running and that it can see its models (if they live on an external drive, the drive must be connected). For another AI server, check that it's running with a model loaded, and that the address in Settings is right. For Gemini, Claude or ChatGPT, open Settings to see the message, and check the key and your internet connection.
 - **Mac: "macOS may be blocking Recipe Box from your home network".** The first time Recipe Box connects to a database server on your network, macOS asks whether to allow it. Answer **Allow**; Recipe Box keeps trying for a while as you do. If you clicked Don't Allow, turn Recipe Box on in System Settings → Privacy & Security → Local Network.
 - **A recipe says it used the basic parser.** It went in while no AI was available. Fix the AI, then click **Re-run AI**.
-- **Failed.** Open the recipe to see why. Web sites that block Recipe Box can be added with their Print page instead (see "Adding recipes").
+- **Failed.** Open the recipe to see why. It's only a flag: a failed recipe can't go in a group, but you can still edit the recipe (saving clears the flag), or click **Clear** to remove it, or **Try again**. Web sites that block Recipe Box can be added with their Print page instead (see "Adding recipes").
 - **The AI misread something.** Use **Edit**. For badly read scans, try a clearer scan, or a cloud AI, which reads hard pages better.

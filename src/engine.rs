@@ -274,6 +274,16 @@ impl Engine {
                 Ok(same_title(&known, &stem))
             }
             Incoming::Url(url) => Ok(same_url(&known, url)),
+            Incoming::Recipe(item) => {
+                let m = &item.meta;
+                if let Some((id, _)) = self.db.find_uid(&m.uid).await? {
+                    if let Some(k) = known.iter().find(|k| k.id == id) {
+                        return Ok(Some(k.title.clone()));
+                    }
+                }
+                let url = if m.source_url.is_empty() { None } else { same_url(&known, &m.source_url) };
+                Ok(url.or_else(|| same_title(&known, &m.title)).or_else(|| same_text(&known, &m.raw_text)))
+            }
             Incoming::Text(text) => {
                 if let Some(title) = same_text(&known, &extract::tidy(text)) {
                     return Ok(Some(title));
@@ -307,6 +317,53 @@ impl Engine {
         Ok(id)
     }
 
+    /// Save these recipes to a zip (see transfer.rs). Returns how many.
+    pub async fn export_recipes(&self, ids: &[i64], path: &Path) -> Result<usize> {
+        let items = crate::transfer::collect(&self.db, Some(ids)).await?;
+        if items.is_empty() {
+            return Err(anyhow!("Those recipes aren't there any more."));
+        }
+        let (n, p) = (items.len(), path.to_path_buf());
+        tokio::task::spawn_blocking(move || crate::transfer::write_recipes(&p, &items)).await??;
+        Ok(n)
+    }
+
+    /// Add the recipes in such a zip. Returns how many, and the ones held
+    /// back as possible duplicates, with the title each one resembles.
+    pub async fn import_recipes(&self, path: &Path) -> Result<(usize, Vec<(Incoming, String)>)> {
+        let p = path.to_path_buf();
+        let items = tokio::task::spawn_blocking(move || crate::transfer::read_recipes(&p)).await??;
+        let (mut added, mut held) = (0, vec![]);
+        for item in items {
+            let item = Arc::new(item);
+            let incoming = Incoming::Recipe(item.clone());
+            match self.suspect_duplicate(&incoming).await? {
+                Some(title) => held.push((incoming, title)),
+                None => {
+                    self.add_recipe(&item).await?;
+                    added += 1;
+                }
+            }
+        }
+        Ok((added, held))
+    }
+
+    /// Add one recipe from a file, as a recipe of its own: it never replaces one.
+    pub async fn add_recipe(&self, item: &crate::transfer::Item) -> Result<i64> {
+        let mut meta = item.meta.clone();
+        if meta.uid.is_empty() || self.db.find_uid(&meta.uid).await?.is_some() {
+            meta.uid = uuid::Uuid::new_v4().to_string();
+        }
+        let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        meta.created_at = now.clone(); // "Added" is when it came into this box
+        meta.updated_at = now;
+        meta.status = "ready".into();
+        meta.error.clear();
+        let id = self.db.put_recipe(None, &crate::transfer::Item { meta, photos: item.photos.clone(), original: None }).await?;
+        self.changed();
+        Ok(id)
+    }
+
     pub async fn requeue(&self, id: i64) -> Result<()> {
         self.db.requeue(id).await?;
         self.kick();
@@ -325,55 +382,23 @@ impl Engine {
     }
 
     /// Save a recipe typed into the New Recipe form, with its photos (already
-    /// normalized). Then, in the background, let the AI suggest a category,
-    /// cuisine, tags and a description, without touching what was typed.
-    /// Save a recipe typed into the New Recipe form. It shows at once, as
-    /// typed; then the AI reads it like any other document and the recipe is
-    /// replaced with its version (unless it was edited meanwhile). What was
-    /// typed in `details` always ends up in the tan box, and step photos stay
-    /// with their steps even if the AI merges or splits steps.
-    pub async fn add_manual(self: &Arc<Self>, d: Draft, details: &str, photos: Vec<Vec<u8>>, step_photos: Vec<(i64, Vec<u8>)>) -> Result<i64> {
+    /// normalized). It shows at once, as typed, and goes in the queue for the
+    /// AI to read like any other recipe (see `process`). A stub stays as typed:
+    /// with little more than a title, the AI could make a recipe up.
+    pub async fn add_manual(&self, d: Draft, stub: bool, photos: Vec<Vec<u8>>, step_photos: Vec<(i64, Vec<u8>)>) -> Result<i64> {
         let id = self.db.insert_ready(&d).await?;
         for p in photos {
             self.db.add_photo(id, "image/jpeg", p).await?;
         }
-        let typed_steps = ai::steps(&d.instructions);
-        let mut placed = Vec::new(); // (photo id, the step's text as typed, step number)
         for (step, p) in step_photos {
-            let pid = self.db.add_step_photo(id, p, step).await?;
-            let text = typed_steps.get((step - 1).max(0) as usize).cloned().unwrap_or_default();
-            placed.push((pid, text, step));
+            self.db.add_step_photo(id, p, step).await?;
         }
-        self.changed();
-        let eng = self.clone();
-        let details = details.to_string();
-        tokio::spawn(async move {
-            let saved_at = eng.db.updated_at(id).await.unwrap_or_default();
-            let mut text = format!("{}\n\n", d.title);
-            if !details.is_empty() {
-                text.push_str(&format!("Details (oven, times, yield…):\n{details}\n\n"));
-            }
-            text.push_str(&format!("Ingredients:\n{}\n\nInstructions:\n{}\n\n{}", d.ingredients, d.instructions, d.notes));
-            let (mut ai_draft, parsed_by, _) = eng.structure(&text, "").await;
-            if !parsed_by.starts_with("AI") {
-                return; // no AI: the recipe stays as typed
-            }
-            ai_draft.title = d.title.clone(); // the title is the user's
-            keep_details(&mut ai_draft.facts, &d.facts);
-            if !matches!(eng.db.replace_if_untouched(id, &ai_draft, &parsed_by, &saved_at).await, Ok(true)) {
-                return; // edited meanwhile: leave it alone
-            }
-            let ai_steps = ai::steps(&ai_draft.instructions);
-            for (pid, typed, step) in placed {
-                let new = crate::photos::step_for_text(&typed, &ai_steps)
-                    .map(|i| i as i64 + 1)
-                    .unwrap_or_else(|| step.min(ai_steps.len().max(1) as i64));
-                if new != step {
-                    let _ = eng.db.set_photo_step(pid, new).await;
-                }
-            }
-            eng.changed();
-        });
+        if stub {
+            self.db.set_stub(id, true).await?;
+            self.changed();
+            return Ok(id);
+        }
+        self.requeue(id).await?; // last, so the AI doesn't start before the photos are in
         Ok(id)
     }
 
@@ -608,51 +633,24 @@ impl Engine {
         });
     }
 
-    /// Structure text with Ollama if possible, otherwise the basic parser.
-    /// Returns (draft, parsed_by, warning).
-    async fn structure(&self, text: &str, file_name: &str) -> (Draft, String, Option<String>) {
+    /// Have the AI organize a recipe's text. Returns (draft, parsed_by), or
+    /// why it couldn't.
+    async fn ask_ai(&self, text: &str, file_name: &str) -> std::result::Result<(Draft, String), String> {
         if let Some(cloud) = self.cloud() {
             let name = cloud.provider.name();
-            let model = self.cloud_model().await;
-            return match model {
-                Ok(m) => match cloud.structure(&m, text, file_name).await {
-                    Ok(d) => (d, format!("AI ({name} {m})"), None),
-                    Err(e) => (
-                        ai::basic_parse(text, file_name),
-                        "basic parser".into(),
-                        Some(format!("{name} couldn't organize this ({e}), so the basic parser was used. Try Re-run AI.")),
-                    ),
-                },
-                Err(e) => (
-                    ai::basic_parse(text, file_name),
-                    "basic parser".into(),
-                    Some(format!("Organized with the basic parser because {name} isn't working: {e} Check Settings, then use Re-run AI.")),
-                ),
-            };
+            let m = self.cloud_model().await.map_err(|e| format!("{name} isn't working: {e} Check Settings."))?;
+            let d = cloud.structure(&m, text, file_name).await.map_err(|e| format!("{name} couldn't organize this ({e})."))?;
+            return Ok((d, format!("AI ({name} {m})")));
         }
         let (want, _) = self.wanted_models().await;
-        match self.ai().models().await {
-            Ok(installed) => match Ai::pick(&want, &installed, false) {
-                Some(m) => match self.ai().structure(&m, text, file_name).await {
-                    Ok(d) => (d, format!("AI ({m})"), None),
-                    Err(e) => (
-                        ai::basic_parse(text, file_name),
-                        "basic parser".into(),
-                        Some(format!("The AI step failed ({e}), so the basic parser was used. Try Re-run AI.")),
-                    ),
-                },
-                None => (
-                    ai::basic_parse(text, file_name),
-                    "basic parser".into(),
-                    Some("None of the installed Ollama models can read text, so the basic parser was used.".into()),
-                ),
-            },
-            Err(_) => (
-                ai::basic_parse(text, file_name),
-                "basic parser".into(),
-                Some("Organized with the basic parser because no AI was available on this computer. If you have Ollama, start it and use Re-run AI.".into()),
-            ),
-        }
+        let installed = self
+            .ai()
+            .models()
+            .await
+            .map_err(|_| "No AI was available on this computer. If you have Ollama, start it.".to_string())?;
+        let m = Ai::pick(&want, &installed, false).ok_or("None of the installed Ollama models can read text.")?;
+        let d = self.ai().structure(&m, text, file_name).await.map_err(|e| format!("The AI step failed ({e})."))?;
+        Ok((d, format!("AI ({m})")))
     }
 
     /// The cloud model to use, checking the key if it hasn't been yet.
@@ -701,6 +699,8 @@ impl Engine {
                     Ok(Some(item)) => {
                         let label = if item.origin == "web" {
                             domain_of(&item.source_url)
+                        } else if item.origin == "manual" {
+                            eng.db.get(item.id).await.ok().flatten().map(|r| r.draft.title).unwrap_or_default()
                         } else if item.origin == "text" || item.original_name.is_empty() {
                             "pasted text".into()
                         } else {
@@ -711,7 +711,9 @@ impl Engine {
                         let id = item.id;
                         if let Err(e) = eng.process(item).await {
                             eprintln!("import {id} failed: {e}");
-                            let _ = eng.db.fail(id, &e.to_string()).await;
+                            // A recipe that's already there stays as it is.
+                            let there = matches!(eng.db.get(id).await, Ok(Some(r)) if r.draft.has_recipe());
+                            let _ = if there { eng.db.keep(id, &unchanged(&e.to_string())).await } else { eng.db.fail(id, &e.to_string()).await };
                         }
                         *eng.working_on.lock().unwrap() = None;
                         eng.changed();
@@ -732,6 +734,12 @@ impl Engine {
     }
 
     async fn process(&self, item: crate::db::QueuedItem) -> Result<()> {
+        // What's in the recipe already: typed in, or from an earlier run.
+        let Some(before) = self.db.get(item.id).await? else { return Ok(()) };
+        let typed = item.origin == "manual" || (item.raw_text.trim().is_empty() && item.origin != "web" && item.original.is_none() && before.draft.has_recipe());
+        if typed {
+            return self.process_typed(&before).await;
+        }
         let mut photo: Option<Vec<u8>> = None;
         // A scanned page: kept until the end to cut its step-by-step photos out.
         let mut page: Option<Vec<u8>> = None;
@@ -807,7 +815,16 @@ impl Engine {
             text
         };
 
-        let (draft, parsed_by, warning) = self.structure(&text, &item.original_name).await;
+        let (draft, parsed_by, warning) = match self.ask_ai(&text, &item.original_name).await {
+            Ok((d, by)) => (d, by, None),
+            // Running the AI again on a recipe that's fine mustn't make it worse.
+            Err(why) if before.draft.has_recipe() => return self.db.keep(item.id, &unchanged(&why)).await,
+            Err(why) => (
+                ai::basic_parse(&text, &item.original_name),
+                "basic parser".into(),
+                Some(format!("{why} The basic parser was used instead. Try Re-run AI.")),
+            ),
+        };
         // Step photos go in before the recipe is marked ready, so it never
         // shows up without them.
         if let Some(bytes) = page {
@@ -821,18 +838,51 @@ impl Engine {
             // Keep the recipe, but show why it's rough.
             self.db.set_warning(item.id, &w).await?;
         }
-        // Backstop for duplicates the up-front check couldn't see (e.g. a scan
-        // with an unhelpful file name): flag it once the real title is known.
-        let others: Vec<_> = self.db.identities().await?.into_iter().filter(|k| k.id != item.id).collect();
-        if let Some(t) = same_title(&others, &draft.title) {
-            let mut msg = format!("This might be a duplicate of \u{201c}{t}\u{201d}. If so, you can delete one with the trash can.");
-            if let Some(w) = self.db.get(item.id).await?.map(|r| r.error).filter(|e| !e.is_empty()) {
-                msg = format!("{w}\n{msg}");
-            }
-            self.db.set_warning(item.id, &msg).await?;
-        }
+        self.flag_duplicate(item.id, &draft.title).await?;
         if let Some(p) = photo.and_then(|p| normalize_photo(&p).ok()) {
             self.db.add_photo(item.id, "image/jpeg", p).await?;
+        }
+        Ok(())
+    }
+
+    /// A typed-in recipe is its own document: the AI reads what's in it now.
+    /// Its title stays, its details always end up in the tan box, and step
+    /// photos stay with their steps even if the AI merges or splits steps.
+    async fn process_typed(&self, r: &crate::model::Recipe) -> Result<()> {
+        let text = r.draft.as_text();
+        if text.is_empty() {
+            return self.db.keep(r.id, "There's nothing here for the AI to read yet. Add the recipe with Edit, then use Re-run AI.").await;
+        }
+        let (mut d, parsed_by) = match self.ask_ai(&text, "").await {
+            Ok(x) => x,
+            Err(why) => return self.db.keep(r.id, &unchanged(&why)).await,
+        };
+        if self.db.updated_at(r.id).await? != r.updated_at {
+            return self.db.keep(r.id, "").await; // edited meanwhile: the edits win
+        }
+        keep_typed(&mut d, &r.draft);
+        let (old, new) = (ai::steps(&r.draft.instructions), ai::steps(&d.instructions));
+        for p in r.photos.iter().filter(|p| p.step > 0) {
+            let text = old.get(p.step as usize - 1).cloned().unwrap_or_default();
+            let step = crate::photos::step_for_text(&text, &new).map(|i| i as i64 + 1).unwrap_or_else(|| p.step.min(new.len().max(1) as i64));
+            if step != p.step {
+                self.db.set_photo_step(p.id, step).await?;
+            }
+        }
+        // No duplicate note: the New Recipe form warned about the title already.
+        self.db.finish(r.id, &d, "", &parsed_by).await
+    }
+
+    /// Backstop for duplicates the up-front check couldn't see (e.g. a scan
+    /// with an unhelpful file name): flag it once the real title is known.
+    async fn flag_duplicate(&self, id: i64, title: &str) -> Result<()> {
+        let others: Vec<_> = self.db.identities().await?.into_iter().filter(|k| k.id != id).collect();
+        if let Some(t) = same_title(&others, title) {
+            let mut msg = format!("This might be a duplicate of \u{201c}{t}\u{201d}. If so, you can delete one with the trash can.");
+            if let Some(w) = self.db.get(id).await?.map(|r| r.error).filter(|e| !e.is_empty()) {
+                msg = format!("{w}\n{msg}");
+            }
+            self.db.set_warning(id, &msg).await?;
         }
         Ok(())
     }
@@ -914,6 +964,32 @@ impl Engine {
     }
 }
 
+/// The note on a recipe the AI couldn't process.
+fn unchanged(why: &str) -> String {
+    format!("{why} The recipe is unchanged. Try Re-run AI.")
+}
+
+/// What the user typed that the AI's version must not lose.
+fn keep_typed(ai: &mut Draft, typed: &Draft) {
+    ai.title = typed.title.clone();
+    keep_details(&mut ai.facts, &typed.facts);
+    for (new, old) in [
+        (&mut ai.ingredients, &typed.ingredients),
+        (&mut ai.instructions, &typed.instructions),
+        (&mut ai.notes, &typed.notes),
+        (&mut ai.description, &typed.description),
+        (&mut ai.category, &typed.category),
+        (&mut ai.cuisine, &typed.cuisine),
+    ] {
+        if new.trim().is_empty() {
+            *new = old.clone();
+        }
+    }
+    if ai.tags.is_empty() {
+        ai.tags = typed.tags.clone();
+    }
+}
+
 fn one_second_after(t: &str) -> String {
     chrono::NaiveDateTime::parse_from_str(t, "%Y-%m-%d %H:%M:%S")
         .map(|d| (d + chrono::Duration::seconds(1)).format("%Y-%m-%d %H:%M:%S").to_string())
@@ -931,6 +1007,8 @@ pub enum Incoming {
     File(PathBuf),
     Url(String),
     Text(String),
+    /// One from an Export Recipe file.
+    Recipe(Arc<crate::transfer::Item>),
 }
 
 /// Words that don't distinguish one recipe from another.
@@ -1074,4 +1152,259 @@ pub fn normalize_image(mut img: image25::DynamicImage) -> Result<Vec<u8>> {
     let mut out = std::io::Cursor::new(Vec::new());
     image25::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 85).encode_image(&rgb)?;
     Ok(out.into_inner())
+}
+
+#[cfg(test)]
+mod typed_tests {
+    use super::*;
+    use crate::model::Fact;
+
+    fn meatloaf() -> Draft {
+        Draft {
+            title: "Meatloaf".into(),
+            facts: vec![Fact { label: "Oven".into(), value: "350°F".into() }],
+            ingredients: "- 2 lb ground beef\n- 1 egg".into(),
+            instructions: "1. Mix everything.\n2. Bake for an hour.".into(),
+            ..Default::default()
+        }
+    }
+
+    /// An Ollama that answers with one recipe. Returns its address.
+    async fn mock_ai(answer: Option<&'static str>) -> String {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                tokio::spawn(async move {
+                    let mut req = Vec::new();
+                    let mut buf = [0u8; 8192];
+                    loop {
+                        let n = s.read(&mut buf).await.unwrap_or(0);
+                        req.extend_from_slice(&buf[..n]);
+                        let t = String::from_utf8_lossy(&req).to_string();
+                        let Some((head, body)) = t.split_once("\r\n\r\n") else { if n == 0 { return } else { continue } };
+                        let len = head.lines().find_map(|l| l.to_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())).unwrap_or(0);
+                        if n == 0 || body.len() >= len { break }
+                    }
+                    let req = String::from_utf8_lossy(&req).to_string();
+                    let (code, body) = if req.starts_with("GET") {
+                        (200, serde_json::json!({"models": [{"name": "m", "model": "m", "capabilities": ["completion"]}]}).to_string())
+                    } else if req.starts_with("POST /api/show") {
+                        (200, serde_json::json!({"capabilities": ["completion"]}).to_string())
+                    } else {
+                        match answer {
+                            Some(a) => (200, serde_json::json!({"message": {"role": "assistant", "content": a}, "done": true}).to_string()),
+                            None => (500, "{\"error\":\"out of memory\"}".into()),
+                        }
+                    };
+                    let _ = s.write_all(format!("HTTP/1.1 {code} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+                });
+            }
+        });
+        url
+    }
+
+    async fn engine(name: &str, ollama: &str) -> (Arc<Engine>, PathBuf) {
+        sqlx::any::install_default_drivers();
+        let path = std::env::temp_dir().join(format!("rb-typed-{name}-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}?mode=rwc", path.display())).await.unwrap();
+        let cfg = Config { ollama_url: ollama.into(), ai_provider: "ollama".into(), model: "m".into(), ..Config::default() };
+        (Engine::new(db, cfg, tokio::runtime::Handle::current()), path)
+    }
+
+    async fn done(eng: &Engine, id: i64) -> crate::model::Recipe {
+        for _ in 0..200 {
+            let r = eng.db.get(id).await.unwrap().unwrap();
+            if !crate::model::is_busy(&r.status) {
+                return r;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("never finished");
+    }
+
+    #[tokio::test]
+    async fn ai_reads_typed_recipes() {
+        let url = mock_ai(Some(r#"{"title":"Best Meatloaf","category":"Main Dish","facts":[],"ingredients":"- 2 lb ground beef\n- 1 egg","instructions":"1. Mix.\n2. Bake."}"#)).await;
+        let (eng, path) = engine("ok", &url).await;
+        let id = eng.add_manual(meatloaf(), false, vec![], vec![]).await.unwrap();
+        assert_eq!(eng.db.get(id).await.unwrap().unwrap().status, "queued", "saving puts it in line for the AI");
+        eng.start_worker();
+        let r = done(&eng, id).await;
+        assert_eq!((r.status.as_str(), r.error.as_str(), r.parsed_by.as_str()), ("ready", "", "AI (m)"));
+        assert_eq!((r.draft.title.as_str(), r.draft.category.as_str()), ("Meatloaf", "Main Dish"));
+        assert_eq!(r.draft.facts[0].value, "350°F", "typed details stay");
+
+        // One that failed under 0.2.0 ("The original file is missing.") works with Re-run AI.
+        eng.db.fail(id, "The original file is missing.").await.unwrap();
+        eng.requeue(id).await.unwrap();
+        let r = done(&eng, id).await;
+        assert_eq!((r.status.as_str(), r.error.as_str()), ("ready", ""));
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// With the real Ollama: cargo test --release real_ollama -- --ignored --nocapture
+    #[tokio::test]
+    #[ignore]
+    async fn real_ollama_reads_a_typed_recipe() {
+        let (eng, path) = engine("real", "http://localhost:11434").await;
+        eng.cfg.lock().unwrap().model = "gemma4:12b".into();
+        eng.start_worker();
+        let id = eng.add_manual(meatloaf(), false, vec![], vec![]).await.unwrap();
+        let start = std::time::Instant::now();
+        let r = loop {
+            let r = eng.db.get(id).await.unwrap().unwrap();
+            if !crate::model::is_busy(&r.status) || start.elapsed().as_secs() > 150 { break r }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        };
+        println!("{:?}: {} [{}] {}\n{:#?}", start.elapsed(), r.status, r.parsed_by, r.error, r.draft);
+        assert!(r.parsed_by.starts_with("AI"));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn failed_ai_leaves_the_recipe_alone() {
+        let url = mock_ai(None).await;
+        let (eng, path) = engine("bad", &url).await;
+        eng.start_worker();
+        let id = eng.add_manual(meatloaf(), false, vec![], vec![]).await.unwrap();
+        let r = done(&eng, id).await;
+        assert_eq!(r.status, "ready");
+        assert!(r.error.contains("unchanged"), "says so: {}", r.error);
+        assert_eq!(r.draft.ingredients, meatloaf().ingredients);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn failed_is_only_a_flag() {
+        let (eng, path) = engine("flag", "http://127.0.0.1:9").await;
+        let id = eng.db.insert_ready(&meatloaf()).await.unwrap();
+        eng.db.fail(id, "broken").await.unwrap();
+        eng.db.clear_note(id).await.unwrap();
+        let r = eng.db.get(id).await.unwrap().unwrap();
+        assert_eq!((r.status.as_str(), r.error.as_str()), ("ready", ""));
+
+        eng.db.fail(id, "broken").await.unwrap();
+        let mut d = meatloaf();
+        d.notes = "Use the glass pan.".into();
+        eng.save(id, &RecipeUpdate { draft: d, source: "Mom".into(), stub: false }).await.unwrap();
+        let r = eng.db.get(id).await.unwrap().unwrap();
+        assert_eq!((r.status.as_str(), r.error.as_str(), r.draft.notes.as_str()), ("ready", "", "Use the glass pan."));
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn jpeg(shade: u8) -> Vec<u8> {
+        normalize_image(image25::DynamicImage::ImageRgb8(image25::RgbImage::from_pixel(8, 8, image25::Rgb([shade, 0, 0])))).unwrap()
+    }
+
+    #[tokio::test]
+    async fn export_and_import_recipes() {
+        let (a, pa) = engine("xa", "http://127.0.0.1:9").await;
+        let (b, pb) = engine("xb", "http://127.0.0.1:9").await;
+        let zip = std::env::temp_dir().join(format!("rb-x-{}.zip", std::process::id()));
+        let mut d = meatloaf();
+        d.tags = vec!["beef".into(), "dinner".into()];
+        d.notes = "Crème fraîche, ½ cup".into();
+        let one = a.db.insert_ready(&d).await.unwrap();
+        a.db.add_photo(one, "image/jpeg", jpeg(10)).await.unwrap();
+        a.db.add_photo(one, "image/jpeg", jpeg(20)).await.unwrap();
+        a.db.add_step_photo(one, jpeg(30), 2).await.unwrap();
+        a.db.add_step_photo(one, jpeg(40), 2).await.unwrap();
+        let two = a.db.insert_ready(&meatloaf()).await.unwrap();
+        let mut pie = meatloaf();
+        pie.title = "AC/DC Pie".into();
+        let three = a.db.insert_ready(&pie).await.unwrap();
+
+        assert_eq!(a.export_recipes(&[one, two, three], &zip).await.unwrap(), 3);
+        let names: std::collections::BTreeSet<String> =
+            zip::ZipArchive::new(std::fs::File::open(&zip).unwrap()).unwrap().file_names().map(String::from).collect();
+        let want = [
+            "AC DC Pie/recipe.json", "Meatloaf (2)/recipe.json", "Meatloaf/main.jpg", "Meatloaf/photo-2.jpg",
+            "Meatloaf/recipe.json", "Meatloaf/step-2-2.jpg", "Meatloaf/step-2.jpg",
+        ];
+        assert_eq!(names.iter().map(String::as_str).collect::<Vec<_>>(), want);
+
+        // Into another box: the second Meatloaf is held back, not dropped or merged.
+        let (added, held) = b.import_recipes(&zip).await.unwrap();
+        assert_eq!((added, held.len(), held[0].1.as_str()), (2, 1, "Meatloaf"));
+        let same = |x: &crate::transfer::Item, y: &crate::transfer::Item| {
+            let key = |i: &crate::transfer::Item| {
+                let m = &i.meta;
+                (m.title.clone(), m.tags.clone(), m.notes.clone(), m.ingredients.clone(), m.instructions.clone(), m.facts[0].value.clone(), m.source.clone(), m.origin.clone(), i.photos.clone())
+            };
+            assert_eq!(key(x), key(y));
+        };
+        let ids = b.db.all_ids().await.unwrap();
+        same(&a.db.export_recipe(one).await.unwrap().unwrap(), &b.db.export_recipe(ids[0]).await.unwrap().unwrap());
+
+        // Again: everything is a duplicate. Adding one anyway makes a copy and leaves the first alone.
+        let (added, held) = b.import_recipes(&zip).await.unwrap();
+        assert_eq!((added, held.len()), (0, 3));
+        let Incoming::Recipe(item) = &held[0].0 else { panic!() };
+        let copy = b.add_recipe(item).await.unwrap();
+        assert_eq!(b.db.all_ids().await.unwrap().len(), 3);
+        assert_ne!(b.db.export_recipe(copy).await.unwrap().unwrap().meta.uid, b.db.export_recipe(ids[0]).await.unwrap().unwrap().meta.uid);
+
+        // One in the recycle bin isn't a duplicate, and stays in the bin.
+        b.db.delete(ids[1]).await.unwrap();
+        assert_eq!(b.import_recipes(&zip).await.unwrap().0, 1);
+        assert_eq!(b.db.deleted().await.unwrap().len(), 1);
+
+        // Files that belong elsewhere.
+        a.export_all(&zip).await.unwrap();
+        assert!(b.import_recipes(&zip).await.unwrap_err().to_string().contains("whole recipe box"));
+        std::fs::write(&zip, "not a zip").unwrap();
+        assert!(b.import_recipes(&zip).await.is_err());
+        for p in [pa, pb, zip] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[tokio::test]
+    async fn stubs() {
+        let (eng, path) = engine("stubs", "http://127.0.0.1:9").await;
+        let d = Draft { title: "Tacos".into(), category: "Main Dishes".into(), ingredients: "- 1 lb ground beef".into(), ..Default::default() };
+        let id = eng.add_manual(d, true, vec![], vec![]).await.unwrap();
+        let r = eng.db.get(id).await.unwrap().unwrap();
+        assert_eq!((r.status.as_str(), r.stub), ("ready", true), "the AI leaves stubs alone");
+        assert!(eng.db.search("", "", "", false).await.unwrap().is_empty());
+        assert!(eng.db.facet("category", false).await.unwrap().is_empty());
+        assert!(eng.db.search("taco", "", "", true).await.unwrap()[0].stub);
+        assert!(eng.db.needing_ai(&[id]).await.unwrap().is_empty());
+        // Always in its groups, with its ingredients.
+        let plan = eng.db.create_plan("Week").await.unwrap();
+        eng.db.add_to_plan(plan, id).await.unwrap();
+        let list = eng.db.plan_list(plan).await.unwrap();
+        assert!(list[0].0.stub && list[0].1.contains("ground beef"));
+        // Still counts as a duplicate, and travels as a stub.
+        assert_eq!(eng.suspect_duplicate(&Incoming::Text("Tacos\n1 lb beef and other things".into())).await.unwrap().as_deref(), Some("Tacos"));
+        let item = eng.db.export_recipe(id).await.unwrap().unwrap();
+        let copy = eng.add_recipe(&item).await.unwrap();
+        assert!(eng.db.get(copy).await.unwrap().unwrap().stub);
+        // Filled in and unchecked in Edit: an ordinary recipe.
+        eng.save(id, &RecipeUpdate { draft: r.draft, source: String::new(), stub: false }).await.unwrap();
+        assert_eq!(eng.db.search("", "", "", false).await.unwrap().len(), 1);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn combining_shopping_items() {
+        let (eng, path) = engine("shop", "http://127.0.0.1:9").await;
+        eng.db.shop_add("sugar", "sugar", "1 cup", "Cake, Pie", false).await.unwrap();
+        eng.db.shop_add("caster sugar", "caster sugar", "½ cup + 100 g", "Pie, Scones", false).await.unwrap();
+        let find = |v: &[crate::db::ShopItem], n: &str| v.iter().find(|x| x.name == n).cloned();
+        let list = eng.db.shopping().await.unwrap();
+        let (from, into) = (find(&list, "caster sugar").unwrap(), find(&list, "sugar").unwrap());
+        eng.db.shop_merge(&from, &into).await.unwrap();
+        let now = eng.db.shopping().await.unwrap();
+        assert_eq!(now.len(), 1);
+        assert_eq!((now[0].name.as_str(), now[0].quantity.as_str(), now[0].sources.as_str()), ("sugar", "1 ½ cups + 100 g", "Cake, Pie, Scones"));
+        eng.db.shop_unmerge(&from, &into).await.unwrap();
+        let back = eng.db.shopping().await.unwrap();
+        assert_eq!(find(&back, "sugar").unwrap().quantity, "1 cup");
+        assert_eq!(find(&back, "caster sugar").unwrap().quantity, "½ cup + 100 g");
+        let _ = std::fs::remove_file(path);
+    }
 }

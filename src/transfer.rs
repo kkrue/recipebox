@@ -9,6 +9,12 @@
 //! Every recipe has a permanent id (uid). Importing a recipe you already have
 //! replaces your copy only if the incoming one was changed more recently, so
 //! files can go back and forth without duplicates.
+//!
+//! Picked recipes (Export Recipe) go in a plain .zip instead, one folder each:
+//!   Meatloaf/recipe.json      the recipe's text fields
+//!   Meatloaf/main.jpg, photo-2.jpg, step-3.jpg ...
+//! Each folder stands on its own. These are added one by one, with the usual
+//! duplicate check, and never replace anything.
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -45,6 +51,7 @@ pub struct RecipeMeta {
     pub status: String,
     pub error: String,
     pub origin: String,
+    pub stub: bool,
     /// In the file only: photo file names, main photo first.
     pub photos: Vec<PhotoRef>,
     /// In the file only: where the original document is stored.
@@ -61,6 +68,7 @@ pub struct PhotoRef {
 }
 
 /// One recipe with its photos (main flag, step, JPEG bytes) and original document.
+#[derive(Debug)]
 pub struct Item {
     pub meta: RecipeMeta,
     pub photos: Vec<(bool, i64, Vec<u8>)>,
@@ -186,6 +194,121 @@ pub fn read_file(path: &Path) -> Result<Vec<Item>> {
         let photos = m.photos.iter().filter_map(|p| read(&p.file).map(|d| (p.main, p.step, d))).collect();
         let original = m.original_file.as_deref().and_then(&mut read);
         items.push(Item { meta: m, photos, original });
+    }
+    Ok(items)
+}
+
+const RECIPE_FORMAT: &str = "recipebox-recipe";
+const RECIPE_VERSION: u32 = 1;
+
+/// recipe.json
+#[derive(Serialize, Deserialize)]
+struct RecipeFile {
+    format: String,
+    version: u32,
+    #[serde(flatten)]
+    recipe: RecipeMeta,
+}
+
+/// Write picked recipes to a zip, each in a folder named after it.
+pub fn write_recipes(path: &Path, items: &[Item]) -> Result<()> {
+    let tmp = path.with_extension("partial");
+    let file = std::fs::File::create(&tmp).with_context(|| format!("couldn't create {}", tmp.display()))?;
+    let mut zip = zip::ZipWriter::new(file);
+    let text = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let stored = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
+    let mut used = std::collections::HashSet::new();
+    for item in items {
+        let base = crate::gui::safe_filename(&item.meta.title);
+        let mut dir = base.clone();
+        let mut n = 2;
+        while !used.insert(dir.to_lowercase()) {
+            dir = format!("{base} ({n})");
+            n += 1;
+        }
+        let mut m = item.meta.clone();
+        m.status = "ready".into();
+        m.error.clear(); // notes are about this copy
+        m.original_file = None;
+        m.photos.clear();
+        let mut names = std::collections::HashSet::new();
+        for (i, (main, step, data)) in item.photos.iter().enumerate() {
+            let base = match (main, step) {
+                (true, _) => "main".to_string(),
+                (_, 0) => format!("photo-{}", i + 1),
+                (_, s) => format!("step-{s}"),
+            };
+            let mut name = format!("{base}.jpg");
+            let mut n = 2;
+            while !names.insert(name.clone()) {
+                name = format!("{base}-{n}.jpg");
+                n += 1;
+            }
+            zip.start_file(format!("{dir}/{name}"), stored)?;
+            zip.write_all(data)?;
+            m.photos.push(PhotoRef { file: name, main: *main, step: *step });
+        }
+        zip.start_file(format!("{dir}/recipe.json"), text)?;
+        let f = RecipeFile { format: RECIPE_FORMAT.into(), version: RECIPE_VERSION, recipe: m };
+        zip.write_all(serde_json::to_string_pretty(&f)?.as_bytes())?;
+    }
+    zip.finish()?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+/// Read a zip made by `write_recipes` (also after being unpacked and zipped again).
+pub fn read_recipes(path: &Path) -> Result<Vec<Item>> {
+    const NOT_OURS: &str = "That file wasn't made by Export Recipe.";
+    // Far more than any real recipe; a damaged or hostile file can't fill the memory.
+    const MAX_FILE: u64 = 50 * 1024 * 1024;
+    let file = std::fs::File::open(path).with_context(|| format!("couldn't open {}", path.display()))?;
+    let mut zip = zip::ZipArchive::new(file).map_err(|_| anyhow!(NOT_OURS))?;
+    if zip.by_name("manifest.json").is_ok() {
+        bail!("That file holds a whole recipe box. To bring it in, use Settings \u{2192} Recipe files \u{2192} Import Recipes.");
+    }
+    let found: Vec<String> = zip
+        .file_names()
+        .filter(|n| (*n == "recipe.json" || n.ends_with("/recipe.json")) && !n.starts_with("__MACOSX/"))
+        .map(String::from)
+        .collect();
+    let mut read = |name: &str| -> Option<Vec<u8>> {
+        let f = zip.by_name(name).ok()?;
+        let mut v = Vec::new();
+        f.take(MAX_FILE + 1).read_to_end(&mut v).ok()?;
+        (v.len() as u64 <= MAX_FILE).then_some(v)
+    };
+    let mut items = vec![];
+    for name in found {
+        let dir = name.strip_suffix("recipe.json").unwrap_or("");
+        let json = read(&name).ok_or_else(|| anyhow!("{name} in that file is damaged."))?;
+        // Other programs' recipe.json files aren't ours.
+        let Ok(head) = serde_json::from_slice::<serde_json::Value>(&json) else { continue };
+        if head["format"] != RECIPE_FORMAT {
+            continue;
+        }
+        if head["version"].as_u64().unwrap_or(0) > RECIPE_VERSION as u64 {
+            bail!("That file was made by a newer Recipe Box. Update this copy first.");
+        }
+        let mut m = serde_json::from_value::<RecipeFile>(head).with_context(|| format!("{name} in that file is damaged"))?.recipe;
+        if m.title.trim().is_empty() {
+            m.title = "Untitled recipe".into();
+        }
+        let photos = m
+            .photos
+            .iter()
+            .filter_map(|p| {
+                let d = read(&format!("{dir}{}", p.file))?;
+                // Ours are JPEGs already; anything else must at least be a picture.
+                let jpeg = matches!(image25::guess_format(&d), Ok(image25::ImageFormat::Jpeg));
+                let d = if jpeg { d } else { crate::engine::normalize_photo(&d).ok()? };
+                Some((p.main, p.step.max(0), d))
+            })
+            .collect();
+        items.push(Item { meta: m, photos, original: None });
+    }
+    if items.is_empty() {
+        bail!(NOT_OURS);
     }
     Ok(items)
 }

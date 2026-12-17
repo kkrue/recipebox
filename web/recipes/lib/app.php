@@ -40,6 +40,34 @@ function h(?string $s): string
     return htmlspecialchars($s ?? '', ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 }
 
+/** SQL for "is a stub", for a recipes table called r. Databases that no newer app has opened yet have no such column. */
+function stub_sql(): string
+{
+    static $sql = null;
+    return $sql ??= db()->query("SELECT 1 FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'recipes' AND column_name = 'stub'")->fetchColumn() ? 'r.stub' : '0';
+}
+
+/** A list of recipe cards. Stubs (incomplete on purpose) have their titles in italics. */
+function recipe_cards(array $recipes): string
+{
+    $out = '<ul class="cards">';
+    foreach ($recipes as $r) {
+        $img = $r['photo'] ? '<img src="photo.php?id=' . (int) $r['photo'] . '" alt="" loading="lazy">' : '<div class="noimg" aria-hidden="true">' . h(mb_first($r['title'])) . '</div>';
+        $sub = implode(' · ', array_filter([$r['category'], $r['cuisine']]));
+        $out .= '<li><a href="recipe.php?id=' . (int) $r['id'] . '">' . $img
+            . '<div class="text"><h2' . ($r['stub'] ? ' class="stub"' : '') . '>' . h($r['title']) . '</h2>'
+            . ($sub !== '' ? '<p class="sub">' . h($sub) . '</p>' : '')
+            . '<p class="ingr">' . h(ingredient_names($r['ingredients'])) . '</p></div></a></li>';
+    }
+    return $out . '</ul>';
+}
+
+/** First letter of a title, for cards without a photo. */
+function mb_first(string $s): string
+{
+    return preg_match('/\p{L}/u', $s, $m) ? $m[0] : '·';
+}
+
 /** Escaped text with **bold** turned into <strong>. */
 function rich(string $s): string
 {
@@ -91,7 +119,7 @@ function page_top(string $title, string $active = ''): void
         . '<link rel="icon" href="assets/icon.png"><link rel="apple-touch-icon" href="assets/icon.png">'
         . '<meta name="apple-mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Recipes">'
         . '<title>' . h($title) . ($title === 'Recipe Box' ? '' : ' · Recipe Box') . '</title>'
-        . '<link rel="stylesheet" href="assets/style.css?v=1"></head><body>'
+        . '<link rel="stylesheet" href="assets/style.css?v=2"></head><body>'
         . '<header class="top"><a class="brand" href="./"><img src="assets/icon.png" alt=""><span><b>Recipe</b> Box</span></a><nav>';
     foreach ($nav as [$href, $label, $key]) {
         echo '<a href="' . $href . '"' . ($key === $active ? ' class="on"' : '') . '>' . $label . '</a>';

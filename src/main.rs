@@ -5,9 +5,11 @@
 //! recipe card, tagged and searchable, exportable as PDF.
 
 mod ai;
+mod clipboard;
 mod cloud;
 mod config;
 mod db;
+mod dialogs;
 mod engine;
 mod extract;
 mod gui;

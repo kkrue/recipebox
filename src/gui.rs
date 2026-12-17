@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use crate::db::domain_of;
 use crate::units::{self, System};
 use crate::engine::{Engine, Incoming};
-use crate::model::{Draft, Fact, Recipe, RecipeSummary, RecipeUpdate};
+use crate::model::{is_busy, Draft, Fact, Recipe, RecipeSummary, RecipeUpdate};
 
 const INK: Color32 = Color32::from_rgb(42, 38, 34);
 const MUTED: Color32 = Color32::from_rgb(122, 112, 104);
@@ -45,6 +45,39 @@ enum Msg {
     /// The new version is in place: restart into it.
     UpdateInstalled,
     UpdateFailed(String),
+    /// A system dialog was answered: what to do with the answer.
+    Answer(Box<dyn FnOnce(&mut App, &egui::Context) + Send>),
+}
+
+/// Show a system dialog once this frame is done (see dialogs.rs), then hand
+/// its answer to `then`. Nothing happens if it was cancelled.
+fn ask<T: Send + 'static>(
+    tx: &Sender<Msg>,
+    ctx: &egui::Context,
+    dialog: impl FnOnce() -> Option<T> + 'static,
+    then: impl FnOnce(&mut App, &egui::Context, T) + Send + 'static,
+) {
+    let (tx, ctx) = (tx.clone(), ctx.clone());
+    crate::dialogs::after_frame(move || {
+        if let Some(answer) = dialog() {
+            let _ = tx.send(Msg::Answer(Box::new(move |app, ctx| then(app, ctx, answer))));
+        }
+        ctx.request_repaint();
+    });
+}
+
+/// Where to save a PDF.
+fn pick_pdf(name: &str) -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .set_file_name(name)
+        .set_directory(dirs::document_dir().unwrap_or_default())
+        .add_filter("PDF", &["pdf"])
+        .save_file()
+}
+
+/// The picker for adding photos.
+fn pick_pictures() -> Option<Vec<PathBuf>> {
+    rfd::FileDialog::new().add_filter("Pictures", &["jpg", "jpeg", "png", "webp", "gif"]).pick_files()
 }
 
 /// A right-click menu choice on a text box, carried out at the start of the next frame.
@@ -227,6 +260,7 @@ struct EditState {
     ingredients: String,
     instructions: String,
     notes: String,
+    stub: bool,
 }
 
 impl EditState {
@@ -242,6 +276,7 @@ impl EditState {
             ingredients: r.draft.ingredients.clone(),
             instructions: r.draft.instructions.clone(),
             notes: r.draft.notes.clone(),
+            stub: r.stub,
         }
     }
     fn to_update(&self) -> RecipeUpdate {
@@ -263,8 +298,32 @@ impl EditState {
                 notes: self.notes.trim().into(),
             },
             source: self.source.trim().into(),
+            stub: self.stub,
         }
     }
+}
+
+/// Something that can be taken back for a few seconds.
+#[derive(Clone)]
+enum Undo {
+    /// A recipe was deleted: its id and title.
+    Delete(i64, String),
+    /// Two shopping items were combined: both as they were.
+    Merge { from: crate::db::ShopItem, into: crate::db::ShopItem },
+}
+
+/// A shopping item being dragged onto another.
+#[derive(Clone, Copy)]
+struct ShopDrag(i64);
+
+/// A group's recipes and their combined ingredients, kept until something changes.
+#[derive(Clone)]
+struct Group {
+    id: i64,
+    generation: u64,
+    recipes: Vec<RecipeSummary>,
+    system: System,
+    rows: Vec<units::ShoppingRow>,
 }
 
 pub struct App {
@@ -288,7 +347,18 @@ pub struct App {
     editing: Option<EditState>,
 
     textures: HashMap<(i64, bool), Tex>,
-    url_input: String,
+    /// Is there a web address on the clipboard? Checked when the Actions menu opens.
+    clip_url: Arc<std::sync::atomic::AtomicBool>,
+    actions_open: bool,
+    /// Recipes checked in list view, for exporting. Kept while searching.
+    checked: std::collections::BTreeSet<i64>,
+    /// "Include stubs" by the search box. Off each time the app starts.
+    include_stubs: bool,
+    /// The open group's contents, and whether its ingredients are showing.
+    group: Option<Group>,
+    group_ingredients: bool,
+    /// Ingredients checked in it (by key).
+    ing_checked: std::collections::HashSet<String>,
     paste_text: Option<String>,
     /// The New Recipe form, while open.
     new_recipe: Option<NewRecipe>,
@@ -300,8 +370,8 @@ pub struct App {
     settings: Option<SettingsForm>,
     /// The Help window: open, and the section to scroll to.
     help: Option<Option<String>>,
-    /// The recipe just deleted, for the Undo in its notification.
-    undo: Option<(i64, String, Instant)>,
+    /// What was just done, for the Undo in its notification.
+    undo: Option<(Undo, Instant)>,
     /// The recycle bin: how many are in it, and its window's list while open.
     bin_count: usize,
     bin: Option<Vec<(i64, String, String)>>,
@@ -351,7 +421,13 @@ impl App {
             recipe: None,
             editing: None,
             textures: HashMap::new(),
-            url_input: String::new(),
+            clip_url: Default::default(),
+            actions_open: false,
+            checked: Default::default(),
+            include_stubs: false,
+            group: None,
+            group_ingredients: false,
+            ing_checked: Default::default(),
             paste_text: None,
             new_recipe: None,
             pending_image: None,
@@ -460,12 +536,12 @@ impl App {
 
     fn refresh(&mut self) {
         let eng = self.eng.clone();
-        let (q, c, k) = (self.search.clone(), self.category.clone(), self.cuisine.clone());
+        let (q, c, k, stubs) = (self.search.clone(), self.category.clone(), self.cuisine.clone(), self.include_stubs);
         let res = self.block(async move {
-            let list = eng.db.search(&q, &c, &k).await?;
-            let cats = eng.db.facet("category").await?;
-            let cuis = eng.db.facet("cuisine").await?;
-            let total = eng.db.search("", "", "").await?.iter().filter(|r| r.status == "ready").count() as i64;
+            let list = eng.db.search(&q, &c, &k, stubs).await?;
+            let cats = eng.db.facet("category", stubs).await?;
+            let cuis = eng.db.facet("cuisine", stubs).await?;
+            let total = eng.db.search("", "", "", stubs).await?.iter().filter(|r| r.status == "ready").count() as i64;
             let queue = eng.db.queue_count().await?;
             let plans = eng.db.plans().await?;
             let shop = eng.db.shopping().await?;
@@ -635,11 +711,12 @@ impl App {
                     self.updating = false;
                     self.toast(e, true);
                 }
-                Msg::Print(p) => match crate::print::print_pdf(&p) {
+                Msg::Print(p) => ask(&self.tx, ctx, move || Some(crate::print::print_pdf(&p)), |app, _, res| match res {
                     Ok(crate::print::Printed::Dialog) => {}
-                    Ok(crate::print::Printed::Opened) => self.toast("Opened the PDF. Print it from there.", false),
-                    Err(e) => self.toast(format!("Couldn't print: {e}"), true),
-                },
+                    Ok(crate::print::Printed::Opened) => app.toast("Opened the PDF. Print it from there.", false),
+                    Err(e) => app.toast(format!("Couldn't print: {e}"), true),
+                }),
+                Msg::Answer(then) => then(self, ctx),
                 Msg::Reveal(p) => reveal(&p),
                 Msg::DbTest(r) => {
                     if let Some(f) = self.settings.as_mut() {
@@ -709,12 +786,13 @@ impl App {
         if let Err(e) = self.block(async move { eng.db.delete(id).await }) {
             return self.toast(format!("Couldn't delete: {e}"), true);
         }
+        self.checked.remove(&id);
         if self.selected == Some(id) {
             self.selected = None;
             self.recipe = None;
         }
         self.toast = None;
-        self.undo = Some((id, title.to_string(), Instant::now()));
+        self.undo = Some((Undo::Delete(id, title.to_string()), Instant::now()));
         self.eng.changed();
     }
 
@@ -729,9 +807,9 @@ impl App {
         }
     }
 
-    /// "Deleted …  Undo", for a few seconds after a delete.
+    /// "Deleted …  Undo", for a few seconds after a delete (or combining shopping items).
     fn undo_notice(&mut self, ctx: &egui::Context) {
-        let Some((id, title, at)) = self.undo.clone() else { return };
+        let Some((what, at)) = self.undo.clone() else { return };
         if at.elapsed() > Duration::from_secs(8) {
             self.undo = None;
             return;
@@ -740,8 +818,12 @@ impl App {
         egui::Area::new(egui::Id::new("undo-notice")).anchor(Align2::CENTER_BOTTOM, [0.0, -40.0]).order(egui::Order::Foreground).show(ctx, |ui| {
             Frame::new().fill(INK).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(16, 8)).show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    let short: String = title.chars().take(50).collect();
-                    ui.label(RichText::new(format!("Deleted \u{201c}{short}\u{201d}")).color(Color32::WHITE).size(14.0));
+                    let short = |t: &str| t.chars().take(50).collect::<String>();
+                    let text = match &what {
+                        Undo::Delete(_, title) => format!("Deleted \u{201c}{}\u{201d}", short(title)),
+                        Undo::Merge { from, into } => format!("Combined {} into {}", short(&from.name), short(&into.name)),
+                    };
+                    ui.label(RichText::new(text).color(Color32::WHITE).size(14.0));
                     ui.add_space(10.0);
                     undo = ui.add(egui::Button::new(RichText::new("Undo").color(Color32::WHITE).strong()).fill(BROWN)).clicked();
                 });
@@ -749,7 +831,16 @@ impl App {
         });
         if undo {
             self.undo = None;
-            self.restore_recipe(id);
+            match what {
+                Undo::Delete(id, _) => self.restore_recipe(id),
+                Undo::Merge { from, into } => {
+                    let eng = self.eng.clone();
+                    if let Err(e) = self.block(async move { eng.db.shop_unmerge(&from, &into).await }) {
+                        self.toast(format!("Couldn't undo: {e}"), true);
+                    }
+                    self.eng.changed();
+                }
+            }
         }
         ctx.request_repaint_after(Duration::from_millis(250));
     }
@@ -906,6 +997,7 @@ impl App {
                 Incoming::File(p) => eng.add_file(p).await,
                 Incoming::Url(u) => eng.add_url(u).await,
                 Incoming::Text(t) => eng.add_text(t).await,
+                Incoming::Recipe(r) => eng.add_recipe(r).await,
             }
         });
         match res {
@@ -947,7 +1039,12 @@ impl App {
             if all_images && self.recipe.is_some() && self.editing.is_none() {
                 self.drop_choice = Some(dropped); // photos for this recipe, or new recipes?
             } else {
-                self.add_paths(dropped);
+                let (zips, files): (Vec<_>, Vec<_>) =
+                    dropped.into_iter().partition(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")));
+                for z in zips {
+                    self.import_recipes(ctx, z);
+                }
+                self.add_paths(files);
             }
         }
         // Pasting a web address while no text box is active imports it.
@@ -991,6 +1088,11 @@ impl App {
                 self.search.clear();
                 self.filters_changed = true;
             }
+            ui.add_space(4.0);
+            let stubs = text_checkbox(ui, &mut self.include_stubs, "Include stubs");
+            if stubs.on_hover_text("Show recipe stubs too. Their titles are in italics.").changed() {
+                self.filters_changed = true;
+            }
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button("Help").on_hover_text("How to use Recipe Box (F1)").clicked() {
@@ -1000,31 +1102,122 @@ impl App {
                     self.open_settings();
                 }
                 ui.add_space(10.0);
-                if ui.button("Paste Recipe…").clicked() {
-                    self.paste_text = Some(String::new());
+                let mut open = false; // the contents only run while it's open
+                ui.menu_button("Actions ▼", |ui| {
+                    open = true;
+                    self.actions_menu(ui);
+                });
+                if open && !self.actions_open {
+                    let (found, ctx) = (self.clip_url.clone(), ui.ctx().clone());
+                    crate::clipboard::check(move |yes| {
+                        found.store(yes, Ordering::SeqCst);
+                        ctx.request_repaint();
+                    });
                 }
-                if ui.button("New Recipe").on_hover_text("Type in a recipe yourself").clicked() {
-                    self.recipe = None;
-                    self.editing = None;
-                    self.new_recipe = Some(NewRecipe::default());
-                }
-                if ui.button("Add Files…").clicked() {
-                    if let Some(files) = rfd::FileDialog::new()
-                        .add_filter("Recipes", &["pdf", "docx", "doc", "odt", "rtf", "txt", "md", "html", "htm", "jpg", "jpeg", "png", "webp", "gif"])
-                        .pick_files()
-                    {
-                        self.add_paths(files);
-                    }
-                }
-                let go = ui.button("Add URL").clicked();
-                let r = edit_menu(ui.add(egui::TextEdit::singleline(&mut self.url_input).hint_text("Paste a web address").desired_width(230.0)));
-                if go || (r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))) {
-                    let u = std::mem::take(&mut self.url_input);
-                    if !u.trim().is_empty() {
-                        self.add_url(u);
-                    }
-                }
+                self.actions_open = open;
             });
+        });
+    }
+
+    fn actions_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(170.0);
+        if ui.button("New Recipe").on_hover_text("Type in a recipe yourself").clicked() {
+            self.recipe = None;
+            self.editing = None;
+            self.new_recipe = Some(NewRecipe::default());
+            ui.close_menu();
+        }
+        if ui.button("Add Files…").clicked() {
+            let dialog = || {
+                rfd::FileDialog::new()
+                    .add_filter("Recipes", &["pdf", "docx", "doc", "odt", "rtf", "txt", "md", "html", "htm", "jpg", "jpeg", "png", "webp", "gif"])
+                    .pick_files()
+            };
+            ask(&self.tx, ui.ctx(), dialog, |app, _, files| app.add_paths(files));
+            ui.close_menu();
+        }
+        let url = ui
+            .add_enabled(self.clip_url.load(Ordering::SeqCst), egui::Button::new("Add URL"))
+            .on_hover_text("Add the recipe at the web address you copied")
+            .on_disabled_hover_text("Copy a recipe's web address first, then choose this");
+        if url.clicked() {
+            match crate::clipboard::read_url() {
+                Some(u) => self.add_url(u),
+                None => self.toast("There's no web address on the clipboard.", true),
+            }
+            ui.close_menu();
+        }
+        if ui.button("Paste Recipe…").clicked() {
+            self.paste_text = Some(String::new());
+            ui.close_menu();
+        }
+        ui.separator();
+        if ui.button("Import…").on_hover_text("Bring in recipes saved with Export Recipe").clicked() {
+            let dialog = || rfd::FileDialog::new().add_filter("Exported recipes", &["zip"]).pick_file();
+            ask(&self.tx, ui.ctx(), dialog, |app, ctx, path| app.import_recipes(ctx, path));
+            ui.close_menu();
+        }
+        if !self.checked.is_empty() {
+            let n = self.checked.len();
+            if ui.button(format!("Export {n} Recipe{}…", if n == 1 { "" } else { "s" })).clicked() {
+                let ids: Vec<i64> = self.checked.iter().copied().collect();
+                // One recipe's file is named after it.
+                let name = match ids[..] {
+                    [id] => {
+                        let eng = self.eng.clone();
+                        self.block(async move { eng.db.get(id).await }).ok().flatten().map(|r| r.draft.title).unwrap_or_default()
+                    }
+                    _ => "Recipes".into(),
+                };
+                self.export_recipes(ui.ctx(), ids, &name, true);
+                ui.close_menu();
+            }
+        }
+    }
+
+    /// Save recipes to a zip that another Recipe Box can import.
+    fn export_recipes(&mut self, ctx: &egui::Context, ids: Vec<i64>, name: &str, uncheck: bool) {
+        let file = format!("{}.zip", safe_filename(name));
+        let dialog = move || {
+            rfd::FileDialog::new()
+                .set_file_name(&file)
+                .set_directory(dirs::document_dir().unwrap_or_default())
+                .add_filter("Zip file", &["zip"])
+                .save_file()
+        };
+        ask(&self.tx, ctx, dialog, move |app, ctx, path| {
+            let (eng, tx, ctx) = (app.eng.clone(), app.tx.clone(), ctx.clone());
+            app.eng.rt.spawn(async move {
+                let res = eng.export_recipes(&ids, &path).await;
+                let _ = tx.send(Msg::Answer(Box::new(move |app, _| match res {
+                    Ok(n) => {
+                        if uncheck {
+                            app.checked.clear();
+                        }
+                        app.toast(format!("Exported {n} recipe{}", if n == 1 { "" } else { "s" }), false);
+                    }
+                    Err(e) => app.toast(format!("Couldn't export: {e}"), true),
+                })));
+                ctx.request_repaint();
+            });
+        });
+    }
+
+    /// Bring in a zip made by Export Recipe, asking about possible duplicates.
+    fn import_recipes(&mut self, ctx: &egui::Context, path: PathBuf) {
+        let (eng, tx, ctx) = (self.eng.clone(), self.tx.clone(), ctx.clone());
+        self.eng.rt.spawn(async move {
+            let res = eng.import_recipes(&path).await;
+            let _ = tx.send(Msg::Answer(Box::new(move |app, _| match res {
+                Ok((n, held)) => {
+                    app.dupes.extend(held);
+                    if n > 0 {
+                        app.toast(format!("Imported {n} recipe{}", if n == 1 { "" } else { "s" }), false);
+                    }
+                }
+                Err(e) => app.toast(format!("Couldn't import: {e}"), true),
+            })));
+            ctx.request_repaint();
         });
     }
 
@@ -1113,6 +1306,8 @@ impl App {
             if resp.clicked() {
                 self.back();
                 self.plan = Some(id);
+                self.group_ingredients = false;
+                self.ing_checked.clear();
             }
             // A recipe dragged here: highlight, and add it on drop.
             if resp.dnd_hover_payload::<i64>().is_some() {
@@ -1171,14 +1366,8 @@ impl App {
             ui.label(RichText::new(heading).font(bold(22.0)).color(INK));
             let n = self.list.len();
             ui.label(RichText::new(format!("{n} recipe{}", if n == 1 { "" } else { "s" })).color(MUTED));
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.selectable_label(self.list_mode, "List").clicked() {
-                    self.list_mode = true;
-                }
-                if ui.selectable_label(!self.list_mode, "Grid").clicked() {
-                    self.list_mode = false;
-                }
-            });
+            self.checked_label(ui);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| self.mode_switch(ui));
         });
         ui.add_space(12.0);
 
@@ -1198,8 +1387,57 @@ impl App {
         }
 
         let list = self.list.clone();
+        self.recipe_list(ui, &list);
+    }
+
+    /// "· 3 checked  Uncheck All", when any recipes are.
+    fn checked_label(&mut self, ui: &mut egui::Ui) {
+        if !self.checked.is_empty() {
+            ui.label(RichText::new(format!("· {} checked", self.checked.len())).color(BROWN));
+            if ui.small_button("Uncheck All").clicked() {
+                self.checked.clear();
+            }
+        }
+    }
+
+    /// Grid or List (in a right-to-left row).
+    fn mode_switch(&mut self, ui: &mut egui::Ui) {
+        if ui.selectable_label(self.list_mode, "List").clicked() {
+            self.list_mode = true;
+        }
+        if ui.selectable_label(!self.list_mode, "Grid").clicked() {
+            self.list_mode = false;
+        }
+    }
+
+    /// Right-click on a recipe in a list. Failed and queued ones can't go into
+    /// groups, but can be taken out of one.
+    fn recipe_menu(&mut self, resp: &egui::Response, r: &RecipeSummary) {
+        if r.status != "ready" && self.plan.is_none() {
+            return;
+        }
+        resp.context_menu(|ui| {
+            if r.status == "ready" {
+                ui.menu_button("Add to Group", |ui| self.add_to_plan_menu(ui, r.id));
+            }
+            if let Some(pid) = self.plan {
+                if ui.button("Remove from Group").clicked() {
+                    let (eng, id) = (self.eng.clone(), r.id);
+                    match self.block(async move { eng.db.remove_from_plan(pid, id).await }) {
+                        Ok(()) => self.toast(format!("Took {} out of the group", r.title), false),
+                        Err(e) => self.toast(e.to_string(), true),
+                    }
+                    self.eng.changed();
+                    ui.close_menu();
+                }
+            }
+        });
+    }
+
+    /// Recipes as a grid of cards or a list, whichever is chosen.
+    fn recipe_list(&mut self, ui: &mut egui::Ui, list: &[RecipeSummary]) {
         if self.list_mode {
-            self.list_rows(ui, &list);
+            self.list_rows(ui, list);
             return;
         }
         let gap = 16.0;
@@ -1249,7 +1487,7 @@ impl App {
             }
         }
         // Status badge for items still in the queue.
-        let busy = r.status == "queued" || r.status == "processing";
+        let busy = is_busy(&r.status);
         if busy || r.status == "failed" {
             let (txt, col) = match r.status.as_str() {
                 "queued" => ("Queued", MUTED),
@@ -1265,7 +1503,7 @@ impl App {
         }
 
         let text_w = w - 24.0;
-        let mut job = LayoutJob::simple(r.title.clone(), bold(15.0), INK, text_w);
+        let mut job = title_job(&r.title, r.stub, 15.0, text_w);
         job.wrap.max_rows = 2;
         let galley = ui.fonts(|f| f.layout_job(job));
         let ty = thumb.max.y + 10.0;
@@ -1277,18 +1515,22 @@ impl App {
         if resp.clicked() {
             self.open(r.id);
         }
-        if r.status == "ready" {
-            resp.context_menu(|ui| {
-                ui.menu_button("Add to Group", |ui| self.add_to_plan_menu(ui, r.id));
-            });
-        }
+        self.recipe_menu(&resp, r);
     }
 
     /// List view: title, category, ingredient names.
+    /// The Export checkboxes go to the left of the rows, partly in the margin.
     fn list_rows(&mut self, ui: &mut egui::Ui, list: &[RecipeSummary]) {
-        let w = ui.available_width() - 6.0;
+        let mut area = ui.available_rect_before_wrap();
+        area.min.x -= CHECK_MARGIN;
+        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(area), |ui| self.list_rows_in(ui, list));
+    }
+
+    fn list_rows_in(&mut self, ui: &mut egui::Ui, list: &[RecipeSummary]) {
+        let w = ui.available_width() - 6.0 - CHECK_STRIP;
         // Header, with draggable dividers between the columns (double-click resets).
-        let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 24.0), Sense::hover());
+        let (strip, rect) = row_rects(ui, w, 24.0);
+        ui.painter().text(strip.center(), Align2::CENTER_CENTER, "EXPORT", bold(11.0), MUTED);
         for i in 0..2 {
             let frac = if i == 0 { self.cols.0 } else { self.cols.0 + self.cols.1 };
             let x = rect.min.x + w * frac;
@@ -1326,8 +1568,14 @@ impl App {
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             for (n, r) in list.iter().enumerate() {
-                let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click_and_drag());
-                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                let (strip, rect) = row_rects(ui, w, 34.0);
+                if r.status == "ready" {
+                    let mut on = self.checked.contains(&r.id);
+                    if strip_checkbox(ui, strip, &mut on).changed() {
+                        if on { self.checked.insert(r.id); } else { self.checked.remove(&r.id); }
+                    }
+                }
+                let resp = ui.interact(rect, ui.id().with(("row", r.id)), Sense::click_and_drag()).on_hover_cursor(CursorIcon::PointingHand);
                 if r.status == "ready" {
                     resp.dnd_set_drag_payload(r.id);
                 }
@@ -1340,14 +1588,13 @@ impl App {
                     "failed" => ("Failed".to_string(), ERR),
                     _ => ([r.category.as_str(), r.cuisine.as_str()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · "), INK),
                 };
-                let cells: [(String, FontId, Color32); 3] = [
-                    (r.title.clone(), bold(14.0), INK),
-                    (category, FontId::proportional(13.5), cat_color),
-                    (r.ingredient_names.clone(), FontId::proportional(13.0), MUTED),
+                let cells: [(LayoutJob, Color32); 3] = [
+                    (title_job(&r.title, r.stub, 14.0, cols[0] - 18.0), INK),
+                    (LayoutJob::simple(category, FontId::proportional(13.5), cat_color, cols[1] - 18.0), cat_color),
+                    (LayoutJob::simple(r.ingredient_names.clone(), FontId::proportional(13.0), MUTED, cols[2] - 18.0), MUTED),
                 ];
                 let mut x = rect.min.x + 12.0;
-                for ((text, font, color), cw) in cells.into_iter().zip(cols) {
-                    let mut job = LayoutJob::simple(text, font, color, cw - 18.0);
+                for ((mut job, color), cw) in cells.into_iter().zip(cols) {
                     job.wrap.max_rows = 1;
                     let g = ui.fonts(|f| f.layout_job(job));
                     p.galley(egui::pos2(x, rect.center().y - g.size().y / 2.0), g, color);
@@ -1356,11 +1603,7 @@ impl App {
                 if resp.clicked() {
                     self.open(r.id);
                 }
-                if r.status == "ready" {
-                    resp.context_menu(|ui| {
-                        ui.menu_button("Add to Group", |ui| self.add_to_plan_menu(ui, r.id));
-                    });
-                }
+                self.recipe_menu(&resp, r);
             }
         });
     }
@@ -1372,7 +1615,7 @@ impl App {
             self.back_keep_plan();
             return;
         };
-        let busy = r.status == "queued" || r.status == "processing";
+        let busy = is_busy(&r.status);
         let system = self.recipe_system(&r);
 
         // Toolbar
@@ -1382,7 +1625,7 @@ impl App {
             if ui.button(back_label).clicked() || esc {
                 self.back_keep_plan();
             }
-            if r.status == "ready" {
+            if !busy {
                 ui.add_space(12.0);
                 // The recipe's own choice, or the app-wide setting if it has none.
                 let current = match system {
@@ -1408,17 +1651,17 @@ impl App {
                 }
             }
             ui.add_space(12.0);
-            if r.status == "ready" && ui.add(egui::Button::new(RichText::new("Edit").color(Color32::WHITE)).fill(BROWN)).clicked() {
+            // A typed-in recipe can be edited while the AI reads it; the edits win.
+            if (!busy || r.origin == "manual") && ui.add(egui::Button::new(RichText::new("Edit").color(Color32::WHITE)).fill(BROWN)).clicked() {
                 self.editing = Some(EditState::from(&r));
             }
             if r.status == "ready" {
                 ui.menu_button("Add to Group ▼", |ui| self.add_to_plan_menu(ui, r.id));
+            }
+            if !busy {
                 if r.photos.is_empty() {
                     if ui.button("Print…").clicked() {
                         self.print_recipe(&r, false);
-                    }
-                    if ui.button("Export PDF…").clicked() {
-                        self.export_pdf(&r, false);
                     }
                 } else {
                     ui.menu_button("Print ▼", |ui| {
@@ -1431,19 +1674,24 @@ impl App {
                             self.print_recipe(&r, false);
                         }
                     });
-                    ui.menu_button("Export PDF ▼", |ui| {
-                        if ui.button("With Photos…").clicked() {
-                            ui.close_menu();
-                            self.export_pdf(&r, true);
-                        }
-                        if ui.button("Without Photos…").clicked() {
-                            ui.close_menu();
-                            self.export_pdf(&r, false);
-                        }
-                    });
                 }
+                ui.menu_button("Export ▼", |ui| {
+                    let pdf: &[(&str, bool)] =
+                        if r.photos.is_empty() { &[("PDF…", false)] } else { &[("PDF With Photos…", true), ("PDF Without Photos…", false)] };
+                    for (label, photos) in pdf {
+                        if ui.button(*label).clicked() {
+                            ui.close_menu();
+                            self.export_pdf(ui.ctx(), &r, *photos);
+                        }
+                    }
+                    ui.separator();
+                    if ui.button("Export Recipe…").on_hover_text("Save it with its photos, to import into another Recipe Box").clicked() {
+                        ui.close_menu();
+                        self.export_recipes(ui.ctx(), vec![r.id], &r.draft.title, false);
+                    }
+                });
             }
-            if !busy && ui.button("Re-run AI").on_hover_text("Process the original text again (keeps photos and source)").clicked() {
+            if !busy && ui.button("Re-run AI").on_hover_text("Have the AI read the recipe again (keeps photos and source)").clicked() {
                 let eng = self.eng.clone();
                 if let Err(e) = self.block(async move { eng.requeue(r.id).await }) {
                     self.toast(e.to_string(), true);
@@ -1488,6 +1736,15 @@ impl App {
         });
     }
 
+    /// Clear a recipe's failed flag, or the note on it.
+    fn clear_note(&mut self, id: i64) {
+        let eng = self.eng.clone();
+        if let Err(e) = self.block(async move { eng.db.clear_note(id).await }) {
+            self.toast(e.to_string(), true);
+        }
+        self.eng.changed();
+    }
+
     fn recipe_sheet(&mut self, ui: &mut egui::Ui, r: &Recipe) {
         let w = ui.available_width();
         // Status banners
@@ -1503,12 +1760,14 @@ impl App {
             "failed" => {
                 let mut retry = false;
                 let mut del = false;
+                let mut clear = false;
                 banner(ui, Color32::from_rgb(250, 232, 228), ERR, |ui| {
                     ui.vertical(|ui| {
                         ui.label(RichText::new("This one couldn't be imported").font(bold(14.0)).color(ERR));
                         ui.label(RichText::new(&r.error).color(ERR));
                         ui.horizontal(|ui| {
                             retry = ui.button("Try again").clicked();
+                            clear = ui.button("Clear").on_hover_text("Keep it, without the failed flag").clicked();
                             del = ui.button("Delete").clicked();
                         });
                     });
@@ -1518,22 +1777,33 @@ impl App {
                     let id = r.id;
                     let _ = self.block(async move { eng.requeue(id).await });
                 }
+                if clear {
+                    self.clear_note(r.id);
+                }
                 if del {
                     self.delete_recipe(r.id, &r.draft.title);
                 }
                 ui.add_space(12.0);
             }
             _ if !r.error.is_empty() => {
+                let mut clear = false;
                 banner(ui, Color32::from_rgb(252, 243, 226), WARN, |ui| {
-                    ui.label(RichText::new(&r.error).color(WARN));
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new(&r.error).color(WARN));
+                        clear = ui.button("Dismiss").clicked();
+                    });
                 });
+                if clear {
+                    self.clear_note(r.id);
+                }
                 ui.add_space(12.0);
             }
             _ => {}
         }
 
         ui.vertical_centered(|ui| {
-            ui.label(RichText::new(&r.draft.title).font(bold(30.0)).color(INK));
+            let title = RichText::new(&r.draft.title).font(bold(30.0)).color(INK);
+            ui.label(if r.stub { title.italics() } else { title });
             if !r.draft.description.is_empty() {
                 ui.label(RichText::new(&r.draft.description).size(14.0).color(MUTED));
             }
@@ -1541,7 +1811,7 @@ impl App {
         ui.add_space(16.0);
 
         // Photos
-        if r.status == "ready" || !r.photos.is_empty() {
+        if !is_busy(&r.status) || !r.photos.is_empty() {
             self.photos(ui, r, w);
         }
 
@@ -1646,7 +1916,7 @@ impl App {
         ui.separator();
         ui.horizontal_wrapped(|ui| {
             let small = |t: String| RichText::new(t).size(12.5).color(MUTED);
-            if r.status == "ready" {
+            if !is_busy(&r.status) {
                 ui.label(small("Category:".into()));
                 let cats = self.category_choices();
                 if let Some(v) = pick_menu(ui, &r.draft.category, &cats, false) {
@@ -1777,9 +2047,8 @@ impl App {
             }
         }
         if ui.button("+ Add Photos…").on_hover_text("Or drag pictures onto the window").clicked() {
-            if let Some(files) = rfd::FileDialog::new().add_filter("Pictures", &["jpg", "jpeg", "png", "webp", "gif"]).pick_files() {
-                self.add_photos(r.id, files);
-            }
+            let id = r.id;
+            ask(&self.tx, ui.ctx(), pick_pictures, move |app, _, files| app.add_photos(id, files));
         }
         ui.add_space(10.0);
     }
@@ -1925,22 +2194,16 @@ impl App {
         }
     }
 
-    fn export_pdf(&mut self, r: &Recipe, with_photo: bool) {
+    fn export_pdf(&mut self, ctx: &egui::Context, r: &Recipe, with_photo: bool) {
         let name = format!("{}.pdf", safe_filename(&r.draft.title));
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(&name)
-            .set_directory(dirs::document_dir().unwrap_or_default())
-            .add_filter("PDF", &["pdf"])
-            .save_file()
-        else {
-            return;
-        };
         let job = self.recipe_pdf(r, with_photo);
-        self.background(async move {
-            let bytes = job.await.map_err(|e| anyhow::anyhow!("PDF failed: {e}"))?;
-            std::fs::write(&path, bytes).map_err(|e| anyhow::anyhow!("Couldn't save: {e}"))?;
-            open_path(&path);
-            Ok((format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()), None))
+        ask(&self.tx, ctx, move || pick_pdf(&name), move |app, _, path| {
+            app.background(async move {
+                let bytes = job.await.map_err(|e| anyhow::anyhow!("PDF failed: {e}"))?;
+                std::fs::write(&path, bytes).map_err(|e| anyhow::anyhow!("Couldn't save: {e}"))?;
+                open_path(&path);
+                Ok((format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()), None))
+            });
         });
     }
 
@@ -1966,28 +2229,40 @@ impl App {
         }
     }
 
+    /// The open group's contents, read again only when something changed.
+    fn load_group(&mut self, pid: i64) -> Group {
+        let generation = self.eng.generation.load(Ordering::SeqCst);
+        if let Some(g) = self.group.as_ref().filter(|g| g.id == pid && g.generation == generation) {
+            return g.clone();
+        }
+        let eng = self.eng.clone();
+        let list = match self.block(async move { eng.db.plan_list(pid).await }) {
+            Ok(l) => l,
+            Err(e) => {
+                self.toast(format!("Database error: {e}"), true);
+                vec![]
+            }
+        };
+        let pairs: Vec<(String, String)> = list.iter().map(|(r, ing)| (r.title.clone(), ing.clone())).collect();
+        let system = self.plan_system(pid, &pairs);
+        let rows = units::shopping_list(&pairs, system);
+        let g = Group { id: pid, generation, recipes: list.into_iter().map(|x| x.0).collect(), system, rows };
+        self.group = Some(g.clone());
+        g
+    }
+
     fn plan_view(&mut self, ui: &mut egui::Ui) {
         let Some(pid) = self.plan else { return };
         let name = self.plans.iter().find(|p| p.0 == pid).map(|p| p.1.clone()).unwrap_or_default();
-        let eng = self.eng.clone();
-        let recipes: Vec<Recipe> = self
-            .block(async move {
-                let mut out = vec![];
-                for id in eng.db.plan_recipe_ids(pid).await? {
-                    if let Some(r) = eng.db.get(id).await? {
-                        out.push(r);
-                    }
-                }
-                anyhow::Ok(out)
-            })
-            .unwrap_or_default();
-        let pairs: Vec<(String, String)> = recipes.iter().map(|r| (r.draft.title.clone(), r.draft.ingredients.clone())).collect();
-        let system = self.plan_system(pid, &pairs);
-        let rows = units::shopping_list(&pairs, system);
+        let g = self.load_group(pid);
+        let n = g.recipes.len();
 
         ui.horizontal(|ui| {
             ui.label(RichText::new(&name).font(bold(22.0)).color(INK));
-            ui.label(RichText::new(format!("{} recipe{}", recipes.len(), if recipes.len() == 1 { "" } else { "s" })).color(MUTED));
+            ui.label(RichText::new(format!("{n} recipe{}", if n == 1 { "" } else { "s" })).color(MUTED));
+            if !self.group_ingredients {
+                self.checked_label(ui);
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 ui.menu_button("More ▼", |ui| {
                     if ui.button("Rename…").clicked() {
@@ -1999,42 +2274,16 @@ impl App {
                         ui.close_menu();
                     }
                 });
-                if !rows.is_empty() {
-                    if ui.button("Print…").clicked() {
-                        let title = name.clone();
-                        let titles: Vec<String> = recipes.iter().map(|r| r.draft.title.clone()).collect();
-                        let rows = rows.to_vec();
-                        let file = format!("{name} ingredients");
-                        self.print_job(&file, async move {
-                            tokio::task::spawn_blocking(move || crate::pdf::render_list(&title, &titles, &rows)).await?
-                        });
-                    }
-                    if ui.button("Export PDF…").clicked() {
-                        self.export_list_pdf(&name, &recipes, &rows);
-                    }
-                    if ui.button("Copy List").on_hover_text("Copy the ingredient list as text").clicked() {
-                        ui.ctx().copy_text(list_as_text(&name, &rows));
-                        self.toast("Ingredient list copied", false);
-                    }
-                }
-                ui.add_space(10.0);
-                // Totals need one system, so no "as written" here.
-                let mut choice = None;
-                let shown = if system == System::Metric { "Metric" } else { "US" };
-                egui::ComboBox::from_id_salt(("plan-units", pid)).selected_text(shown).width(90.0).show_ui(ui, |ui| {
-                    if ui.selectable_label(system == System::Metric, "Metric").clicked() && system != System::Metric { choice = Some("metric"); }
-                    if ui.selectable_label(system == System::Us, "US").clicked() && system != System::Us { choice = Some("us"); }
-                });
-                ui.label(RichText::new("Units").color(MUTED)); // right-to-left row: shows before the menu
-                if let Some(c) = choice {
-                    let eng = self.eng.clone();
-                    let _ = self.block(async move { eng.db.set_plan_units(pid, c).await });
+                if n > 0 && !self.group_ingredients {
+                    self.mode_switch(ui);
+                } else if n > 0 {
+                    self.group_list_tools(ui, &name, &g);
                 }
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(8.0);
 
-        if recipes.is_empty() {
+        if n == 0 {
             ui.add_space(60.0);
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("No recipes in this group yet").font(bold(17.0)).color(INK));
@@ -2044,44 +2293,87 @@ impl App {
             return;
         }
 
-        // The recipes, as removable chips.
-        let mut remove = None;
-        let mut open = None;
-        ui.horizontal_wrapped(|ui| {
-            for r in &recipes {
-                Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(CornerRadius::same(14)).inner_margin(Margin::symmetric(10, 4)).show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui.add(egui::Label::new(RichText::new(&r.draft.title).color(INK)).sense(Sense::click())).on_hover_cursor(CursorIcon::PointingHand).clicked() {
-                            open = Some(r.id);
-                        }
-                        if ui.small_button("×").on_hover_text("Remove from this group").clicked() {
-                            remove = Some(r.id);
-                        }
-                    });
-                });
+        ui.horizontal(|ui| {
+            if ui.selectable_label(!self.group_ingredients, "Recipes").clicked() {
+                self.group_ingredients = false;
+            }
+            if ui.selectable_label(self.group_ingredients, "Ingredients").clicked() {
+                self.group_ingredients = true;
             }
         });
-        if let Some(id) = remove {
-            let eng = self.eng.clone();
-            let _ = self.block(async move { eng.db.remove_from_plan(pid, id).await });
+        ui.add_space(12.0);
+        if self.group_ingredients {
+            self.group_ingredients_view(ui, &g);
+        } else {
+            self.recipe_list(ui, &g.recipes);
+        }
+    }
+
+    /// Units, Copy List, Export PDF and Print for a group's ingredients (in a
+    /// right-to-left row).
+    fn group_list_tools(&mut self, ui: &mut egui::Ui, name: &str, g: &Group) {
+        let titles = || g.recipes.iter().map(|r| r.title.clone()).collect::<Vec<_>>();
+        if !g.rows.is_empty() {
+            if ui.button("Print…").clicked() {
+                let (title, titles, rows) = (name.to_string(), titles(), g.rows.clone());
+                self.print_job(&format!("{name} ingredients"), async move {
+                    tokio::task::spawn_blocking(move || crate::pdf::render_list(&title, &titles, &rows)).await?
+                });
+            }
+            if ui.button("Export PDF…").clicked() {
+                self.export_list_pdf(ui.ctx(), name, titles(), &g.rows);
+            }
+            if ui.button("Copy List").on_hover_text("Copy the ingredient list as text").clicked() {
+                ui.ctx().copy_text(list_as_text(name, &g.rows));
+                self.toast("Ingredient list copied", false);
+            }
+        }
+        ui.add_space(10.0);
+        // Totals need one system, so no "as written" here.
+        let mut choice = None;
+        let shown = if g.system == System::Metric { "Metric" } else { "US" };
+        egui::ComboBox::from_id_salt(("plan-units", g.id)).selected_text(shown).width(90.0).show_ui(ui, |ui| {
+            if ui.selectable_label(g.system == System::Metric, "Metric").clicked() && g.system != System::Metric { choice = Some("metric"); }
+            if ui.selectable_label(g.system == System::Us, "US").clicked() && g.system != System::Us { choice = Some("us"); }
+        });
+        ui.label(RichText::new("Units").color(MUTED)); // right-to-left row: shows before the menu
+        if let Some(c) = choice {
+            let (eng, pid) = (self.eng.clone(), g.id);
+            let _ = self.block(async move { eng.db.set_plan_units(pid, c).await });
             self.eng.changed();
         }
-        if let Some(id) = open {
-            self.open(id);
-        }
+    }
 
-        let mut add_row: Option<units::ShoppingRow> = None;
-        ui.add_space(14.0);
+    /// A group's combined ingredients: check some and add them to the shopping list.
+    fn group_ingredients_view(&mut self, ui: &mut egui::Ui, g: &Group) {
+        if g.rows.is_empty() {
+            ui.label(RichText::new("No ingredients in these recipes yet.").color(MUTED));
+            return;
+        }
+        let mut add: Vec<units::ShoppingRow> = vec![];
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Ingredient list").font(bold(18.0)).color(BROWN));
-            ui.label(RichText::new("Right-click an ingredient to put it on the shopping list").size(12.5).color(MUTED));
+            let picked: Vec<_> = g.rows.iter().filter(|r| self.ing_checked.contains(&r.key)).cloned().collect();
+            let label = match picked.len() {
+                0 => "Add to Shopping List".to_string(),
+                n => format!("Add {n} to Shopping List"),
+            };
+            let button = egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(BROWN);
+            if ui.add_enabled(!picked.is_empty(), button).on_disabled_hover_text("Check the ingredients you need first").clicked() {
+                add = picked;
+            }
         });
-        ui.add_space(4.0);
+        ui.add_space(8.0);
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                let w = ui.available_width();
-                let cols = [w * 0.24, w * 0.56, w * 0.20];
-                egui::Grid::new("shopping").num_columns(3).striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
+                let w = ui.available_width() - 30.0;
+                let cols = [w * 0.28, w * 0.52, w * 0.20];
+                egui::Grid::new("shopping").num_columns(4).striped(true).spacing([10.0, 6.0]).show(ui, |ui| {
+                    let on = g.rows.iter().filter(|r| self.ing_checked.contains(&r.key)).count();
+                    let mut all = on == g.rows.len();
+                    let some = on > 0 && !all;
+                    if ui.scope(|ui| plain_checkbox(ui, &mut all, some)).inner.on_hover_text("Check or uncheck all").changed() {
+                        self.ing_checked = if all { g.rows.iter().map(|r| r.key.clone()).collect() } else { Default::default() };
+                    }
                     for (h, cw) in ["INGREDIENT", "RECIPES", "TOTAL"].iter().zip(cols) {
                         ui.allocate_ui(Vec2::new(cw - 10.0, 18.0), |ui| {
                             ui.set_width(cw - 10.0);
@@ -2089,26 +2381,40 @@ impl App {
                         });
                     }
                     ui.end_row();
-                    for row in &rows {
-                        let cells = [
-                            RichText::new(&row.name).font(bold(14.5)).color(INK),
-                            RichText::new(&row.recipes).size(13.5).color(MUTED),
-                            RichText::new(&row.total).font(bold(14.5)).color(INK),
+                    for row in &g.rows {
+                        let mut on = self.ing_checked.contains(&row.key);
+                        let mut toggled = ui.scope(|ui| plain_checkbox(ui, &mut on, false)).inner.changed();
+                        let listed = self.shop.iter().any(|i| i.key == row.key);
+                        let mut name = LayoutJob::simple(row.name.clone(), bold(14.5), INK, f32::INFINITY);
+                        if listed {
+                            name.append("on the list", 8.0, TextFormat { font_id: FontId::proportional(12.0), color: OK, ..Default::default() });
+                        }
+                        let cells: [egui::WidgetText; 3] = [
+                            name.into(),
+                            RichText::new(&row.recipes).size(13.5).color(MUTED).into(),
+                            RichText::new(&row.total).font(bold(14.5)).color(INK).into(),
                         ];
                         let label = self.shop_label(&row.key);
                         for (c, cw) in cells.into_iter().zip(cols) {
                             let resp = ui
                                 .allocate_ui(Vec2::new(cw - 10.0, 18.0), |ui| {
                                     ui.set_width(cw - 10.0);
-                                    ui.add(egui::Label::new(c).wrap().sense(Sense::click()))
+                                    ui.add(egui::Label::new(c).wrap().selectable(false).sense(Sense::click()))
                                 })
                                 .inner;
+                            if resp.clicked() {
+                                on = !on;
+                                toggled = true;
+                            }
                             resp.context_menu(|ui| {
                                 if ui.button(label).clicked() {
-                                    add_row = Some(row.clone());
+                                    add = vec![row.clone()];
                                     ui.close_menu();
                                 }
                             });
+                        }
+                        if toggled {
+                            if on { self.ing_checked.insert(row.key.clone()); } else { self.ing_checked.remove(&row.key); }
                         }
                         ui.end_row();
                     }
@@ -2116,11 +2422,35 @@ impl App {
             });
             ui.add_space(20.0);
         });
-        if let Some(row) = add_row {
-            let sources = recipes.iter().filter(|r| row.recipes.contains(&r.draft.title)).map(|r| r.draft.title.clone()).collect::<Vec<_>>().join(", ");
-            let liquid = units::is_liquid(&row.name);
-            self.add_to_shop(row.name.clone(), row.key.clone(), row.total.clone(), sources, liquid);
+        if !add.is_empty() {
+            self.add_rows_to_shop(g, add);
         }
+    }
+
+    /// Put some of a group's ingredients on the shopping list, and uncheck them
+    /// (adding an item twice adds its amount twice).
+    fn add_rows_to_shop(&mut self, g: &Group, rows: Vec<units::ShoppingRow>) {
+        let titles: Vec<String> = g.recipes.iter().map(|r| r.title.clone()).collect();
+        let eng = self.eng.clone();
+        let items = rows.clone();
+        let res = self.block(async move {
+            for row in &items {
+                let sources = titles.iter().filter(|t| row.recipes.contains(*t)).cloned().collect::<Vec<_>>().join(", ");
+                eng.db.shop_add(&row.name, &row.key, &row.total, &sources, units::is_liquid(&row.name)).await?;
+            }
+            anyhow::Ok(())
+        });
+        match res {
+            Ok(()) => {
+                for r in &rows {
+                    self.ing_checked.remove(&r.key);
+                }
+                let what = if let [one] = &rows[..] { one.name.clone() } else { format!("{} ingredients", rows.len()) };
+                self.toast(format!("Added {what} to the shopping list"), false);
+            }
+            Err(e) => self.toast(e.to_string(), true),
+        }
+        self.eng.changed();
     }
 
     // ---------- shopping list ----------
@@ -2147,48 +2477,86 @@ impl App {
             ui.vertical_centered(|ui| {
                 ui.label(RichText::new("The shopping list is empty").font(bold(17.0)).color(INK));
                 ui.add_space(4.0);
-                ui.label(RichText::new("Right-click an ingredient in a recipe or in a group's ingredient list to add it.").color(MUTED));
+                ui.label(RichText::new("Right-click an ingredient in a recipe, or check the ones you need in a group's Ingredients.").color(MUTED));
             });
             return;
         }
         let mut remove = None;
         let mut save: Option<(i64, String)> = None;
+        let mut merge: Option<(i64, i64)> = None;
+        if items.len() > 1 {
+            ui.label(RichText::new("Same thing under two names? Drag one onto the other to combine them.").size(12.5).color(MUTED));
+            ui.add_space(6.0);
+        }
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
-                ui.set_width(ui.available_width().min(640.0));
-                let w = ui.available_width().min(640.0) - 60.0;
-                egui::Grid::new("shop").num_columns(3).striped(true).spacing([12.0, 6.0]).show(ui, |ui| {
-                    ui.label("");
-                    ui.label(RichText::new("ITEM").font(bold(11.0)).color(MUTED));
-                    ui.label(RichText::new("QUANTITY").font(bold(11.0)).color(MUTED));
-                    ui.end_row();
-                    for it in &items {
-                        if ui.small_button("×").on_hover_text("Remove from the list").clicked() {
-                            remove = Some(it.id);
-                        }
-                        ui.allocate_ui(Vec2::new(w * 0.55, 18.0), |ui| {
-                            ui.set_width(w * 0.55);
-                            let name = ui.add(egui::Label::new(RichText::new(&it.name).font(bold(15.0)).color(INK)).wrap());
-                            if !it.sources.is_empty() {
-                                name.on_hover_text(format!("For: {}", it.sources));
-                            }
-                        });
-                        let qid = egui::Id::new(("shop-qty", it.id));
-                        let typing = ui.memory(|m| m.has_focus(qid));
-                        let buf = self.shop_edits.entry(it.id).or_insert_with(|| it.quantity.clone());
-                        if !typing && *buf != it.quantity && !ui.input(|i| i.pointer.any_pressed()) {
-                            *buf = it.quantity.clone(); // changed elsewhere (e.g. "Add another")
-                        }
-                        let r = edit_menu(ui.add_sized([w * 0.35, 24.0], egui::TextEdit::singleline(buf).id(qid)));
-                        if r.lost_focus() && *buf != it.quantity {
-                            save = Some((it.id, buf.clone()));
-                        }
-                        ui.end_row();
+                let w = ui.available_width().min(640.0);
+                ui.set_width(w);
+                ui.spacing_mut().item_spacing.y = 0.0;
+                let name_x = 46.0;
+                let qty_x = w * 0.62;
+                let (head, _) = ui.allocate_exact_size(Vec2::new(w, 22.0), Sense::hover());
+                for (t, x) in [("ITEM", name_x), ("QUANTITY", qty_x)] {
+                    ui.painter().text(egui::pos2(head.min.x + x, head.center().y), Align2::LEFT_CENTER, t, bold(11.0), MUTED);
+                }
+                for (n, it) in items.iter().enumerate() {
+                    // The row itself is what's dragged and dropped on; the × and
+                    // the quantity box sit on top of it.
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::drag());
+                    resp.dnd_set_drag_payload(ShopDrag(it.id));
+                    let target = resp.dnd_hover_payload::<ShopDrag>().is_some_and(|d| d.0 != it.id);
+                    let bg = if target { Color32::from_rgb(243, 230, 216) } else if n % 2 == 0 { PAPER } else { Color32::WHITE };
+                    ui.painter().rect_filled(rect, CornerRadius::same(4), bg);
+                    if target {
+                        ui.painter().rect_stroke(rect, CornerRadius::same(4), Stroke::new(2.0_f32, BROWN), egui::StrokeKind::Inside);
                     }
-                });
+                    if let Some(d) = resp.dnd_release_payload::<ShopDrag>() {
+                        if d.0 != it.id {
+                            merge = Some((d.0, it.id));
+                        }
+                    }
+                    let mut name = LayoutJob::simple(it.name.clone(), bold(15.0), INK, qty_x - name_x - 10.0);
+                    name.wrap.max_rows = 1;
+                    let name = ui.fonts(|f| f.layout_job(name));
+                    ui.painter().galley(egui::pos2(rect.min.x + name_x, rect.center().y - name.size().y / 2.0), name, INK);
+                    let resp = resp.on_hover_cursor(CursorIcon::Grab);
+                    if !it.sources.is_empty() {
+                        resp.on_hover_text(format!("{}, for: {}", it.name, it.sources));
+                    }
+                    let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(6.0, 5.0))).id_salt(("shop-row", it.id)).layout(Layout::left_to_right(Align::Center)));
+                    if row.small_button("×").on_hover_text("Remove from the list").clicked() {
+                        remove = Some(it.id);
+                    }
+                    let qid = egui::Id::new(("shop-qty", it.id));
+                    let typing = ui.memory(|m| m.has_focus(qid));
+                    let buf = self.shop_edits.entry(it.id).or_insert_with(|| it.quantity.clone());
+                    if !typing && *buf != it.quantity && !ui.input(|i| i.pointer.any_pressed()) {
+                        *buf = it.quantity.clone(); // changed elsewhere (e.g. "Add another")
+                    }
+                    let at = egui::Rect::from_min_max(egui::pos2(rect.min.x + qty_x, rect.min.y + 5.0), rect.max - Vec2::new(6.0, 5.0));
+                    let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(at).id_salt(("shop-qty-cell", it.id)));
+                    let r = edit_menu(cell.add_sized(at.size(), egui::TextEdit::singleline(buf).id(qid)));
+                    if r.lost_focus() && *buf != it.quantity {
+                        save = Some((it.id, buf.clone()));
+                    }
+                }
             });
             ui.add_space(20.0);
         });
+        if let Some((from, into)) = merge {
+            let find = |id| items.iter().find(|i| i.id == id).cloned();
+            if let (Some(from), Some(into)) = (find(from), find(into)) {
+                let (eng, f, t) = (self.eng.clone(), from.clone(), into.clone());
+                match self.block(async move { eng.db.shop_merge(&f, &t).await }) {
+                    Ok(()) => {
+                        self.toast = None;
+                        self.undo = Some((Undo::Merge { from, into }, Instant::now()));
+                    }
+                    Err(e) => self.toast(format!("Couldn't combine them: {e}"), true),
+                }
+                self.eng.changed();
+            }
+        }
         if let Some((id, q)) = save {
             let eng = self.eng.clone();
             let _ = self.block(async move { eng.db.shop_set_quantity(id, q.trim()).await });
@@ -2207,23 +2575,17 @@ impl App {
         self.print_job("Shopping list", async move { tokio::task::spawn_blocking(move || crate::pdf::render_shopping(&items)).await? });
     }
 
-    fn export_list_pdf(&mut self, name: &str, recipes: &[Recipe], rows: &[units::ShoppingRow]) {
-        let Some(path) = rfd::FileDialog::new()
-            .set_file_name(format!("{} ingredients.pdf", safe_filename(name)))
-            .set_directory(dirs::document_dir().unwrap_or_default())
-            .add_filter("PDF", &["pdf"])
-            .save_file()
-        else {
-            return;
-        };
+    fn export_list_pdf(&mut self, ctx: &egui::Context, name: &str, titles: Vec<String>, rows: &[units::ShoppingRow]) {
+        let file = format!("{} ingredients.pdf", safe_filename(name));
         let title = name.to_string();
-        let titles: Vec<String> = recipes.iter().map(|r| r.draft.title.clone()).collect();
         let rows = rows.to_vec();
-        self.background(async move {
-            let bytes = tokio::task::spawn_blocking(move || crate::pdf::render_list(&title, &titles, &rows)).await??;
-            std::fs::write(&path, bytes)?;
-            open_path(&path);
-            Ok((format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()), None))
+        ask(&self.tx, ctx, move || pick_pdf(&file), move |app, _, path| {
+            app.background(async move {
+                let bytes = tokio::task::spawn_blocking(move || crate::pdf::render_list(&title, &titles, &rows)).await??;
+                std::fs::write(&path, bytes)?;
+                open_path(&path);
+                Ok((format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()), None))
+            });
         });
     }
 
@@ -2254,6 +2616,7 @@ impl App {
                     Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(CornerRadius::same(10)).inner_margin(Margin::same(28)).show(ui, |ui| {
                         let fw = width - 56.0;
                         field(ui, "Title", None, |ui| edit_menu(ui.add(egui::TextEdit::singleline(&mut e.title).desired_width(fw).font(bold(16.0)))));
+                        stub_checkbox(ui, &mut e.stub);
                         field(ui, "Description", None, |ui| edit_menu(ui.add(egui::TextEdit::singleline(&mut e.description).desired_width(fw))));
                         ui.columns(2, |c| {
                             field(&mut c[0], "Category", None, |ui| suggest_edit(ui, &mut e.category, &cats));
@@ -2355,6 +2718,7 @@ impl App {
                 Incoming::File(p) => format!("\u{201c}{}\u{201d}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
                 Incoming::Url(u) => format!("This page ({})", domain_of(u)),
                 Incoming::Text(_) => "The pasted recipe".to_string(),
+                Incoming::Recipe(r) => format!("\u{201c}{}\u{201d}", r.meta.title),
             };
             let more = self.dupes.len() - 1;
             let mut choice = 0;
@@ -2387,8 +2751,9 @@ impl App {
             match choice {
                 1 => {
                     self.dupes.remove(0);
+                    let done = if matches!(item, Incoming::Recipe(_)) { "Recipe added" } else { "Added to the queue" };
                     if self.add_now(item) {
-                        self.toast("Added to the queue", false);
+                        self.toast(done, false);
                     }
                 }
                 2 => {
@@ -2829,10 +3194,13 @@ impl App {
                         ui.horizontal(|ui| {
                             edit_menu(ui.add(egui::TextEdit::singleline(&mut f.sqlite_path).desired_width(400.0)));
                             if ui.button("Choose…").clicked() {
-                                if let Some(p) = rfd::FileDialog::new().set_file_name("recipes.db").add_filter("Database", &["db", "sqlite"]).save_file() {
-                                    f.sqlite_path = p.display().to_string();
-                                    f.test = None;
-                                }
+                                let dialog = || rfd::FileDialog::new().set_file_name("recipes.db").add_filter("Database", &["db", "sqlite"]).save_file();
+                                ask(&self.tx, ui.ctx(), dialog, |app, _, p| {
+                                    if let Some(f) = app.settings.as_mut() {
+                                        f.sqlite_path = p.display().to_string();
+                                        f.test = None;
+                                    }
+                                });
                             }
                         });
                     } else {
@@ -2986,67 +3354,64 @@ impl App {
                 eng.changed();
             });
         }
-        let filter = ("Recipe Box file", &["export", "import"][..]);
+        fn recipe_file() -> rfd::FileDialog {
+            rfd::FileDialog::new().add_filter("Recipe Box file", &["export", "import"])
+        }
+        fn settings_file() -> rfd::FileDialog {
+            rfd::FileDialog::new().add_filter("Recipe Box settings", &["toml"])
+        }
+        let documents = || dirs::document_dir().unwrap_or_default();
         match file_action {
-            4 => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("Recipe Box settings.toml")
-                    .set_directory(dirs::document_dir().unwrap_or_default())
-                    .add_filter("Recipe Box settings", &["toml"])
-                    .save_file()
-                {
-                    match self.eng.cfg().export_settings(&path) {
-                        Ok(()) => self.toast("Settings saved", false),
-                        Err(e) => self.toast(format!("Couldn't save the settings: {e}"), true),
-                    }
-                }
-            }
-            5 => {
-                if let Some(path) = rfd::FileDialog::new().add_filter("Recipe Box settings", &["toml"]).pick_file() {
-                    self.import_settings(&path);
-                }
-            }
-            1 => {
-                if let Some(path) = rfd::FileDialog::new()
-                    .set_file_name("recipebox.export")
-                    .set_directory(dirs::document_dir().unwrap_or_default())
-                    .add_filter(filter.0, filter.1)
-                    .save_file()
-                {
-                    let eng = self.eng.clone();
-                    self.background(async move {
+            4 => ask(
+                &self.tx,
+                ctx,
+                move || settings_file().set_file_name("Recipe Box settings.toml").set_directory(documents()).save_file(),
+                |app, _, path| match app.eng.cfg().export_settings(&path) {
+                    Ok(()) => app.toast("Settings saved", false),
+                    Err(e) => app.toast(format!("Couldn't save the settings: {e}"), true),
+                },
+            ),
+            5 => ask(&self.tx, ctx, || settings_file().pick_file(), |app, _, path| app.import_settings(&path)),
+            1 => ask(
+                &self.tx,
+                ctx,
+                move || recipe_file().set_file_name("recipebox.export").set_directory(documents()).save_file(),
+                |app, _, path| {
+                    let eng = app.eng.clone();
+                    app.background(async move {
                         let n = eng.export_all(&path).await?;
                         Ok((format!("Exported {n} recipe{}", if n == 1 { "" } else { "s" }), Some(path)))
                     });
-                }
-            }
-            2 => {
-                if let Some(path) = rfd::FileDialog::new().add_filter(filter.0, filter.1).pick_file() {
-                    let eng = self.eng.clone();
-                    self.background(async move {
-                        let r = eng.import_file(&path).await?;
-                        Ok((format!("Imported: {}", r.summary()), None))
-                    });
-                }
-            }
-            3 => {
-                if let Some(input) = rfd::FileDialog::new().set_title("Choose the recipebox.export to process").add_filter(filter.0, filter.1).pick_file() {
+                },
+            ),
+            2 => ask(&self.tx, ctx, || recipe_file().pick_file(), |app, _, path| {
+                let eng = app.eng.clone();
+                app.background(async move {
+                    let r = eng.import_file(&path).await?;
+                    Ok((format!("Imported: {}", r.summary()), None))
+                });
+            }),
+            3 => ask(
+                &self.tx,
+                ctx,
+                || {
+                    let input = recipe_file().set_title("Choose the recipebox.export to process").pick_file()?;
                     let dir = input.parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                    if let Some(out) = rfd::FileDialog::new()
+                    let out = recipe_file()
                         .set_title("Save the processed recipes as")
                         .set_directory(&dir)
                         .set_file_name("recipebox.import")
-                        .add_filter(filter.0, filter.1)
-                        .save_file()
-                    {
-                        let eng = self.eng.clone();
-                        self.background(async move {
-                            let msg = eng.process_for_someone(&input, &out).await?;
-                            Ok((msg, None))
-                        });
-                    }
-                }
-            }
+                        .save_file()?;
+                    Some((input, out))
+                },
+                |app, _, (input, out)| {
+                    let eng = app.eng.clone();
+                    app.background(async move {
+                        let msg = eng.process_for_someone(&input, &out).await?;
+                        Ok((msg, None))
+                    });
+                },
+            ),
             _ => {}
         }
         if !open {
@@ -3180,10 +3545,23 @@ impl eframe::App for App {
 
         // A recipe being dragged toward a group: show its name by the pointer.
         if let (Some(id), Some(pos)) = (egui::DragAndDrop::payload::<i64>(ctx), ctx.pointer_latest_pos()) {
-            if let Some(r) = self.list.iter().find(|r| r.id == *id) {
+            let in_group = self.group.iter().flat_map(|g| &g.recipes);
+            if let Some(r) = self.list.iter().chain(in_group).find(|r| r.id == *id) {
                 egui::Area::new(egui::Id::new("drag-label")).order(egui::Order::Tooltip).fixed_pos(pos + Vec2::new(14.0, 8.0)).interactable(false).show(ctx, |ui| {
                     Frame::new().fill(BROWN).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(10, 5)).show(ui, |ui| {
-                        ui.label(RichText::new(&r.title).color(Color32::WHITE).font(bold(13.5)));
+                        let title = RichText::new(&r.title).color(Color32::WHITE).font(bold(13.5));
+                        ui.label(if r.stub { title.italics() } else { title });
+                    });
+                });
+                ctx.set_cursor_icon(CursorIcon::Grabbing);
+            }
+        }
+        // The same for a shopping item being dragged onto another.
+        if let (Some(d), Some(pos)) = (egui::DragAndDrop::payload::<ShopDrag>(ctx), ctx.pointer_latest_pos()) {
+            if let Some(it) = self.shop.iter().find(|it| it.id == d.0) {
+                egui::Area::new(egui::Id::new("shop-drag-label")).order(egui::Order::Tooltip).fixed_pos(pos + Vec2::new(14.0, 8.0)).interactable(false).show(ctx, |ui| {
+                    Frame::new().fill(BROWN).corner_radius(CornerRadius::same(6)).inner_margin(Margin::symmetric(10, 5)).show(ui, |ui| {
+                        ui.label(RichText::new(&it.name).color(Color32::WHITE).font(bold(13.5)));
                     });
                 });
                 ctx.set_cursor_icon(CursorIcon::Grabbing);
@@ -3463,7 +3841,7 @@ fn decode(bytes: &[u8], max: u32) -> Option<egui::ColorImage> {
     Some(egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
 }
 
-fn safe_filename(s: &str) -> String {
+pub fn safe_filename(s: &str) -> String {
     let f: String = s.chars().map(|c| if c.is_alphanumeric() || c == ' ' || c == '-' || c == '\'' { c } else { ' ' }).collect();
     let f = f.split_whitespace().collect::<Vec<_>>().join(" ").replace('\'', "");
     if f.is_empty() { "Recipe".into() } else { f }
@@ -3543,6 +3921,68 @@ fn pick_menu(ui: &mut egui::Ui, current: &str, choices: &[String], allow_none: b
         });
     });
     out
+}
+
+/// A recipe's title for a list: a stub's is in italics.
+fn title_job(title: &str, stub: bool, size: f32, width: f32) -> LayoutJob {
+    let mut job = LayoutJob::single_section(title.to_string(), TextFormat { font_id: bold(size), color: INK, italics: stub, ..Default::default() });
+    job.wrap.max_width = width;
+    job
+}
+
+/// The "Recipe Stub" checkbox in New Recipe and Edit.
+fn stub_checkbox(ui: &mut egui::Ui, on: &mut bool) {
+    ui.horizontal(|ui| {
+        text_checkbox(ui, on, "Recipe Stub");
+        ui.label(RichText::new("incomplete on purpose: one you know by heart, here to put in groups").size(12.0).color(MUTED));
+    });
+    ui.add_space(12.0);
+}
+
+/// Width of the Export column left of the list, and how much of it is in the
+/// page's margin.
+const CHECK_STRIP: f32 = 58.0;
+const CHECK_MARGIN: f32 = 24.0;
+
+/// Space for a list row: where its checkbox goes, and the row itself.
+fn row_rects(ui: &mut egui::Ui, w: f32, h: f32) -> (egui::Rect, egui::Rect) {
+    let (r, _) = ui.allocate_exact_size(Vec2::new(w + CHECK_STRIP, h), Sense::hover());
+    let x = r.min.x + CHECK_STRIP;
+    (egui::Rect::from_min_max(r.min, egui::pos2(x, r.max.y)), egui::Rect::from_min_max(egui::pos2(x, r.min.y), r.max))
+}
+
+/// A checkbox in the middle of `strip`. It's drawn in a layout of its own, so
+/// it can't push the rows around.
+fn strip_checkbox(ui: &mut egui::Ui, strip: egui::Rect, on: &mut bool) -> egui::Response {
+    let side = (CHECK_STRIP - ui.spacing().icon_width) / 2.0;
+    let area = egui::Rect::from_min_max(egui::pos2(strip.min.x + side, strip.min.y), strip.max);
+    let mut c = ui.new_child(egui::UiBuilder::new().max_rect(area).id_salt(("strip", strip.min.y as i32)).layout(Layout::left_to_right(Align::Center)));
+    plain_checkbox(&mut c, on, false)
+}
+
+/// A checkbox without text that stands out on white and on paper.
+/// `some` shows a dash: some of the things it stands for are checked.
+fn plain_checkbox(c: &mut egui::Ui, on: &mut bool, some: bool) -> egui::Response {
+    checkbox_colors(c);
+    c.add(egui::Checkbox::without_text(on).indeterminate(some))
+}
+
+/// The same look, with a label.
+fn text_checkbox(ui: &mut egui::Ui, on: &mut bool, label: &str) -> egui::Response {
+    ui.scope(|ui| {
+        checkbox_colors(ui);
+        ui.checkbox(on, RichText::new(label).color(INK))
+    })
+    .inner
+}
+
+fn checkbox_colors(c: &mut egui::Ui) {
+    let w = &mut c.visuals_mut().widgets;
+    for (v, line) in [(&mut w.inactive, MUTED), (&mut w.hovered, BROWN), (&mut w.active, BROWN)] {
+        v.bg_fill = Color32::WHITE;
+        v.bg_stroke = Stroke::new(1.0_f32, line);
+        v.fg_stroke = Stroke::new(2.0_f32, BROWN);
+    }
 }
 
 /// List view column widths (title, category) as fractions of the width.
@@ -3700,6 +4140,11 @@ struct NewRecipe {
     next_photo: u32,
     /// Put the cursor in the title when the form opens.
     focus_title: bool,
+    stub: bool,
+    /// Titles already in the box, to warn about a duplicate while typing, and
+    /// which generation of the data they're from.
+    known: Vec<String>,
+    known_at: Option<u64>,
     /// Where the instructions box is, so a photo dropped on it becomes a step photo.
     instructions_rect: egui::Rect,
 }
@@ -3716,6 +4161,9 @@ impl Default for NewRecipe {
             step_photos: vec![],
             next_photo: 1,
             focus_title: true,
+            stub: false,
+            known: vec![],
+            known_at: None,
             instructions_rect: egui::Rect::NOTHING,
         }
     }
@@ -3846,6 +4294,14 @@ impl App {
         ui.add_space(10.0);
 
         let mut toast: Option<String> = None;
+        let now = self.eng.generation.load(Ordering::SeqCst);
+        if self.new_recipe.as_ref().unwrap().known_at != Some(now) {
+            let eng = self.eng.clone();
+            let titles = self.block(async move { eng.db.titles().await }).unwrap_or_default();
+            let f = self.new_recipe.as_mut().unwrap();
+            f.known = titles;
+            f.known_at = Some(now);
+        }
         let f = self.new_recipe.as_mut().unwrap();
         egui::ScrollArea::vertical().id_salt("new-recipe").auto_shrink([false; 2]).show(ui, |ui| {
             let width = ui.available_width().min(860.0);
@@ -3862,7 +4318,11 @@ impl App {
                             if std::mem::take(&mut f.focus_title) {
                                 r.request_focus();
                             }
+                            if let Some(t) = f.known.iter().find(|t| crate::engine::titles_match(t, &f.title)) {
+                                ui.label(RichText::new(format!("This might be a duplicate: you already have \u{201c}{t}\u{201d}.")).size(13.5).color(WARN));
+                            }
                         });
+                        stub_checkbox(ui, &mut f.stub);
 
                         field(ui, "Details", Some("for the tan box under the title; write it any way you like"), |ui| {
                             edit_menu(ui.add(
@@ -3879,14 +4339,15 @@ impl App {
                             }
                             ui.horizontal(|ui| {
                                 if ui.button("+ Add Photos…").clicked() {
-                                    if let Some(files) = rfd::FileDialog::new().add_filter("Pictures", &["jpg", "jpeg", "png", "webp", "gif"]).pick_files() {
+                                    ask(&self.tx, &ctx, pick_pictures, |app, ctx, files| {
                                         for p in files {
-                                            match NewPhoto::from_file(&ctx, &p) {
+                                            let Some(f) = app.new_recipe.as_mut() else { return };
+                                            match NewPhoto::from_file(ctx, &p) {
                                                 Ok(ph) => f.photos.push(ph),
-                                                Err(e) => toast = Some(e.to_string()),
+                                                Err(e) => app.toast(e.to_string(), true),
                                             }
                                         }
-                                    }
+                                    });
                                 }
                                 if ui.button("Paste Photo").on_hover_text("Add the picture you copied").clicked() {
                                     match clipboard_picture().map(|img| NewPhoto::from_image(&ctx, img)) {
@@ -3923,14 +4384,15 @@ impl App {
                             }
                             ui.horizontal(|ui| {
                                 if ui.button("+ Step Photo…").clicked() {
-                                    if let Some(files) = rfd::FileDialog::new().add_filter("Pictures", &["jpg", "jpeg", "png", "webp", "gif"]).pick_files() {
+                                    ask(&self.tx, &ctx, pick_pictures, |app, ctx, files| {
                                         for p in files {
-                                            match NewPhoto::from_file(&ctx, &p) {
-                                                Ok(ph) => f.add_step_photo(&ctx, ph),
-                                                Err(e) => toast = Some(e.to_string()),
+                                            let Some(f) = app.new_recipe.as_mut() else { return };
+                                            match NewPhoto::from_file(ctx, &p) {
+                                                Ok(ph) => f.add_step_photo(ctx, ph),
+                                                Err(e) => app.toast(e.to_string(), true),
                                             }
                                         }
-                                    }
+                                    });
                                 }
                                 if ui.button("Paste Step Photo").on_hover_text("Add the picture you copied, at the cursor").clicked() {
                                     match clipboard_picture().map(|img| NewPhoto::from_image(&ctx, img)) {
@@ -3988,12 +4450,12 @@ impl App {
             ..Default::default()
         };
         let eng = self.eng.clone();
-        let details = f.details.trim().to_string();
-        match self.block(async move { eng.add_manual(draft, &details, photos, step_photos).await }) {
+        let stub = f.stub;
+        match self.block(async move { eng.add_manual(draft, stub, photos, step_photos).await }) {
             Ok(id) => {
                 self.new_recipe = None;
                 self.open(id);
-                self.toast("Recipe saved", false);
+                self.toast(if stub { "Recipe stub saved" } else { "Recipe saved" }, false);
             }
             Err(e) => self.toast(format!("Couldn't save: {e}"), true),
         }

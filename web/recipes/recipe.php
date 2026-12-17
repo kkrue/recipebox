@@ -32,7 +32,7 @@ echo '<main class="wrap recipe" data-recipe="' . $id . '">';
 echo '<div class="bar"><a class="back" href="./">← All recipes</a>' . units_switch('recipe.php', ['id' => $id], $units)
     . '<button type="button" class="awake" hidden aria-pressed="false">Keep screen on</button></div>';
 
-echo '<article><header class="head"><h1>' . h($r['title']) . '</h1>';
+echo '<article><header class="head"><h1' . (($r['stub'] ?? 0) ? ' class="stub"' : '') . '>' . h($r['title']) . '</h1>';
 if ($r['description'] !== '') {
     echo '<p class="desc">' . h($r['description']) . '</p>';
 }

@@ -1,5 +1,5 @@
 <?php
-// Groups: the list of groups, or one group with its recipes and combined ingredient list.
+// Groups: the list of groups, or one group: its recipes, or their combined ingredient list (view=ingredients).
 declare(strict_types=1);
 require __DIR__ . '/lib/app.php';
 
@@ -34,40 +34,47 @@ $g = $st->fetch();
 if (!$g) {
     fail(404, 'Group not found');
 }
-$st = db()->prepare("SELECT r.id, r.title, r.ingredients FROM plan_recipes pr JOIN recipes r ON r.id = pr.recipe_id AND r.status = 'ready'
+$st = db()->prepare("SELECT r.id, r.title, r.category, r.cuisine, r.ingredients, " . stub_sql() . " AS stub,
+                     (SELECT p.id FROM photos p WHERE p.recipe_id = r.id ORDER BY p.is_cover DESC, p.step DESC, p.id LIMIT 1) AS photo
+                     FROM plan_recipes pr JOIN recipes r ON r.id = pr.recipe_id AND r.status = 'ready'
                      WHERE pr.plan_id = ? ORDER BY pr.id");
 $st->execute([$id]);
 $recipes = $st->fetchAll();
 
-// Totals need one system: the group's own choice, else what most of its recipes use.
-$default = in_array($g['units'], ['metric', 'us'], true) ? $g['units'] : written_in(implode("\n", array_column($recipes, 'ingredients')));
-$units = units_param($default);
-if ($units === 'written') {
-    $units = $default;
+$view = ($_GET['view'] ?? '') === 'ingredients' ? 'ingredients' : 'recipes';
+$switch = '<nav class="units views" aria-label="View">';
+foreach (['recipes' => 'Recipes', 'ingredients' => 'Ingredients'] as $k => $label) {
+    $switch .= '<a' . ($k === $view ? ' class="on" aria-current="true"' : '') . ' href="' . h(url('groups.php', ['id' => $id, 'view' => $k === 'recipes' ? '' : $k])) . '">' . $label . '</a>';
 }
-$rows = shopping_list(array_map(fn($r) => [$r['title'], $r['ingredients']], $recipes), $units);
+$switch .= '</nav>';
 
 page_top($g['name'], 'groups');
 echo '<main class="wrap group" data-list="group-' . $id . '">';
-echo '<div class="bar"><a class="back" href="groups.php">← Groups</a>' . units_switch('groups.php', ['id' => $id], $units, false) . '</div>';
-echo '<h1>' . h($g['name']) . '</h1>';
-if ($recipes) {
-    echo '<p class="inline-list">';
-    foreach ($recipes as $i => $r) {
-        echo ($i ? ' · ' : '') . '<a href="recipe.php?id=' . (int) $r['id'] . '">' . h($r['title']) . '</a>';
-    }
-    echo '</p>';
-}
-if (!$rows) {
-    echo '<div class="empty"><p>No ingredients yet.</p></div>';
+
+if ($view === 'recipes') {
+    echo '<div class="bar"><a class="back" href="groups.php">← Groups</a></div><h1>' . h($g['name']) . '</h1>' . $switch;
+    echo $recipes ? recipe_cards($recipes) : '<div class="empty"><p>No recipes in this group yet.</p></div>';
 } else {
-    echo '<h2>Ingredient list</h2><p class="muted small">Tap an item to check it off.</p><ul class="checklist">';
-    foreach ($rows as $row) {
-        echo '<li tabindex="0" data-key="' . h($row['key']) . '"><span class="box" aria-hidden="true"></span><span class="what"><b>' . h($row['name']) . '</b>'
-            . ($row['total'] !== '' ? ' <span class="qty">' . h($row['total']) . '</span>' : '')
-            . '<small>' . h($row['recipes']) . '</small></span></li>';
+    // Totals need one system: the group's own choice, else what most of its recipes use.
+    $default = in_array($g['units'], ['metric', 'us'], true) ? $g['units'] : written_in(implode("\n", array_column($recipes, 'ingredients')));
+    $units = units_param($default);
+    if ($units === 'written') {
+        $units = $default;
     }
-    echo '</ul>';
+    $rows = shopping_list(array_map(fn($r) => [$r['title'], $r['ingredients']], $recipes), $units);
+    echo '<div class="bar"><a class="back" href="groups.php">← Groups</a>' . units_switch('groups.php', ['id' => $id, 'view' => $view], $units, false) . '</div>';
+    echo '<h1>' . h($g['name']) . '</h1>' . $switch;
+    if (!$rows) {
+        echo '<div class="empty"><p>No ingredients yet.</p></div>';
+    } else {
+        echo '<p class="muted small">Tap an item to check it off.</p><ul class="checklist">';
+        foreach ($rows as $row) {
+            echo '<li tabindex="0" data-key="' . h($row['key']) . '"><span class="box" aria-hidden="true"></span><span class="what"><b>' . h($row['name']) . '</b>'
+                . ($row['total'] !== '' ? ' <span class="qty">' . h($row['total']) . '</span>' : '')
+                . '<small>' . h($row['recipes']) . '</small></span></li>';
+        }
+        echo '</ul>';
+    }
 }
 echo '</main>';
 page_bottom();

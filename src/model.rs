@@ -25,6 +25,32 @@ pub struct Draft {
     pub notes: String,
 }
 
+impl Draft {
+    /// Is there a recipe here, or just a title waiting to be filled in?
+    pub fn has_recipe(&self) -> bool {
+        !self.ingredients.trim().is_empty() || !self.instructions.trim().is_empty()
+    }
+
+    /// The recipe as plain text, for the AI to read when there's no document
+    /// (it was typed in). Empty if there's nothing but a title.
+    pub fn as_text(&self) -> String {
+        let details: Vec<String> = self
+            .facts
+            .iter()
+            .map(|f| if f.label.trim().is_empty() { f.value.clone() } else { format!("{}: {}", f.label, f.value) })
+            .collect();
+        if !self.has_recipe() && details.is_empty() && self.notes.trim().is_empty() {
+            return String::new();
+        }
+        let mut t = format!("{}\n\n", self.title);
+        if !details.is_empty() {
+            t.push_str(&format!("Details (oven, times, yield…):\n{}\n\n", details.join("\n")));
+        }
+        t.push_str(&format!("Ingredients:\n{}\n\nInstructions:\n{}\n\n{}", self.ingredients, self.instructions, self.notes));
+        t
+    }
+}
+
 /// Fields the editor may change (Draft + source).
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
@@ -32,6 +58,7 @@ pub struct RecipeUpdate {
     #[serde(flatten)]
     pub draft: Draft,
     pub source: String,
+    pub stub: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -57,11 +84,18 @@ pub struct Recipe {
     pub status: String,
     /// Failure reason, or a warning on a ready recipe (e.g. basic parser used).
     pub error: String,
-    /// "upload" | "web" | "text" (internal; never printed)
+    /// "upload" | "web" | "text" | "manual" (internal; never printed)
     pub origin: String,
     /// Measurement choice for this recipe: '' (app default), "metric", "us".
     pub units: String,
+    /// Incomplete on purpose: a recipe known by heart, here to be put in groups.
+    pub stub: bool,
     pub photos: Vec<Photo>,
+}
+
+/// Waiting for the AI, or being read by it.
+pub fn is_busy(status: &str) -> bool {
+    matches!(status, "queued" | "processing")
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,6 +111,7 @@ pub struct RecipeSummary {
     pub error: String,
     /// "flour, butter, eggs" for list view.
     pub ingredient_names: String,
+    pub stub: bool,
 }
 
 pub fn split_tags(s: &str) -> Vec<String> {
