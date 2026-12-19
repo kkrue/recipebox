@@ -4,7 +4,7 @@
 
 use eframe::egui::{
     self, text::LayoutJob, Align, Align2, Color32, CornerRadius, CursorIcon, FontFamily, FontId, Frame, Layout, Margin, RichText, Sense,
-    Stroke, TextFormat, TextureHandle, TextureOptions, Vec2,
+    Pos2, Stroke, TextFormat, TextureHandle, TextureOptions, Vec2,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -249,6 +249,14 @@ enum Tex {
 }
 
 #[derive(Default)]
+/// Crop window: the photo, the box (as fractions of the picture, 0..1) and
+/// where a drag started.
+struct CropState {
+    id: i64,
+    sel: Option<egui::Rect>,
+    anchor: Option<Pos2>,
+}
+
 struct EditState {
     title: String,
     description: String,
@@ -310,6 +318,21 @@ enum Undo {
     Delete(i64, String),
     /// Two shopping items were combined: both as they were.
     Merge { from: crate::db::ShopItem, into: crate::db::ShopItem },
+    /// A photo was changed in Edit: what the notice says, and how to put it back.
+    Photo(String, PhotoUndo),
+}
+
+/// How to take back a photo change.
+#[derive(Clone)]
+enum PhotoUndo {
+    /// Moved to another step: its step and main-photo flag before.
+    Step { id: i64, step: i64, was_cover: bool },
+    /// Removed: everything needed to add it again.
+    Removed { recipe_id: i64, mime: String, data: Vec<u8>, step: i64, is_cover: bool },
+    /// Made the main photo: the main photo before, and the step this one had.
+    Main { id: i64, prev: Option<i64>, step: i64 },
+    /// Cropped: the picture before.
+    Cropped { id: i64, mime: String, data: Vec<u8> },
 }
 
 /// A shopping item being dragged onto another.
@@ -380,6 +403,8 @@ pub struct App {
     dupes: Vec<(Incoming, String)>,
     /// The photo shown full size (by id).
     lightbox: Option<i64>,
+    /// The photo being cropped, and the box drawn so far.
+    crop: Option<CropState>,
     toast: Option<(String, Instant, bool)>,
     logo: Option<TextureHandle>,
     list_mode: bool,
@@ -394,7 +419,13 @@ pub struct App {
     shop: Vec<crate::db::ShopItem>,
     /// Quantity being typed, per shopping item.
     shop_edits: HashMap<i64, String>,
+    /// The shopping item being renamed: its id, the name so far, and whether
+    /// the box was just opened.
+    shop_rename: Option<(i64, String, bool)>,
     confirm_clear: bool,
+    /// The backup to restore, once confirmed; and whether that's going on.
+    confirm_restore: Option<PathBuf>,
+    restoring: bool,
 }
 
 impl App {
@@ -439,6 +470,7 @@ impl App {
             drop_choice: None,
             dupes: Vec::new(),
             lightbox: None,
+            crop: None,
             toast: None,
             logo: decode(include_bytes!("../packaging/icon-1024.png"), 96)
                 .map(|img| cc.egui_ctx.load_texture("logo", img, TextureOptions::LINEAR)),
@@ -458,7 +490,10 @@ impl App {
             shopping_open: false,
             shop: vec![],
             shop_edits: HashMap::new(),
+            shop_rename: None,
             confirm_clear: false,
+            confirm_restore: None,
+            restoring: false,
             update: None,
             updating: false,
         }
@@ -572,17 +607,17 @@ impl App {
             }
             Err(e) => self.toast(format!("Database error: {e}"), true),
         }
+        // Read again while editing too: photos are changed in Edit right away.
         if let Some(id) = self.selected {
-            if self.editing.is_none() {
-                let eng = self.eng.clone();
-                match self.block(async move { eng.db.get(id).await }) {
-                    Ok(Some(r)) => self.recipe = Some(r),
-                    Ok(None) => {
-                        self.selected = None;
-                        self.recipe = None;
-                    }
-                    Err(e) => self.toast(format!("Database error: {e}"), true),
+            let eng = self.eng.clone();
+            match self.block(async move { eng.db.get(id).await }) {
+                Ok(Some(r)) => self.recipe = Some(r),
+                Ok(None) => {
+                    self.selected = None;
+                    self.recipe = None;
+                    self.editing = None;
                 }
+                Err(e) => self.toast(format!("Database error: {e}"), true),
             }
         }
     }
@@ -634,8 +669,13 @@ impl App {
         self.shopping_open = false;
     }
 
-    fn shop_label(&self, key: &str) -> &'static str {
-        if self.shop.iter().any(|i| i.key == key) { "Add another to the shopping list" } else { "Add to the shopping list" }
+    /// Is this ingredient on the shopping list, under any name?
+    fn in_shop(&self, key: &str, name: &str) -> bool {
+        self.shop.iter().any(|i| i.is(key, name))
+    }
+
+    fn shop_label(&self, key: &str, name: &str) -> &'static str {
+        if self.in_shop(key, name) { "Add another to the shopping list" } else { "Add to the shopping list" }
     }
 
     fn add_to_shop(&mut self, name: String, key: String, quantity: String, source: String, liquid: bool) {
@@ -822,6 +862,7 @@ impl App {
                     let text = match &what {
                         Undo::Delete(_, title) => format!("Deleted \u{201c}{}\u{201d}", short(title)),
                         Undo::Merge { from, into } => format!("Combined {} into {}", short(&from.name), short(&into.name)),
+                        Undo::Photo(text, _) => text.clone(),
                     };
                     ui.label(RichText::new(text).color(Color32::WHITE).size(14.0));
                     ui.add_space(10.0);
@@ -840,6 +881,7 @@ impl App {
                     }
                     self.eng.changed();
                 }
+                Undo::Photo(_, how) => self.undo_photo(how),
             }
         }
         ctx.request_repaint_after(Duration::from_millis(250));
@@ -1036,8 +1078,12 @@ impl App {
         }
         if !dropped.is_empty() {
             let all_images = dropped.iter().all(|p| crate::extract::is_image(&p.to_string_lossy()));
-            if all_images && self.recipe.is_some() && self.editing.is_none() {
-                self.drop_choice = Some(dropped); // photos for this recipe, or new recipes?
+            if all_images && self.editing.is_some() {
+                if let Some(id) = self.selected {
+                    self.add_photos(id, dropped);
+                }
+            } else if all_images && self.recipe.is_some() {
+                self.drop_choice = Some(dropped); // photos for this recipe (in Edit), or new recipes?
             } else {
                 let (zips, files): (Vec<_>, Vec<_>) =
                     dropped.into_iter().partition(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")));
@@ -1323,6 +1369,16 @@ impl App {
                 }
                 self.eng.changed();
             }
+            resp.context_menu(|ui| {
+                if ui.button("Rename…").clicked() {
+                    self.plan_dialog = Some((Some(id), name.clone(), None));
+                    ui.close_menu();
+                }
+                if ui.button("Delete Group…").clicked() {
+                    self.confirm_delete_plan = Some((id, name.clone()));
+                    ui.close_menu();
+                }
+            });
         }
     }
 
@@ -1620,7 +1676,7 @@ impl App {
 
         // Toolbar
         ui.horizontal(|ui| {
-            let esc = self.lightbox.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let esc = self.lightbox.is_none() && self.crop.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape));
             let back_label = if self.plan.is_some() { "← Back to group" } else { "← All recipes" };
             if ui.button(back_label).clicked() || esc {
                 self.back_keep_plan();
@@ -1811,9 +1867,7 @@ impl App {
         ui.add_space(16.0);
 
         // Photos
-        if !is_busy(&r.status) || !r.photos.is_empty() {
-            self.photos(ui, r, w);
-        }
+        self.photos(ui, r, w);
 
         // Facts bar
         if !r.draft.facts.is_empty() {
@@ -1845,7 +1899,7 @@ impl App {
             section(ui, "Ingredients");
             let named = groups.iter().filter(|g| !g.name.is_empty()).count();
             let cols = if named >= 2 { groups.len().min(3) } else if groups.iter().map(|g| g.items.len()).sum::<usize>() > 10 { 2 } else { 1 };
-            let on_list: std::collections::HashSet<String> = self.shop.iter().map(|i| i.key.clone()).collect();
+            let on_list = self.shop.clone();
             let mut picked: Option<String> = None;
             if cols == 1 {
                 for g in &groups {
@@ -1974,15 +2028,8 @@ impl App {
                         self.lightbox = Some(p.id);
                     }
                     resp.context_menu(|ui| {
-                        if ui.button("Not part of this step").clicked() {
-                            let eng = self.eng.clone();
-                            let id = p.id;
-                            let _ = self.block(async move { eng.db.set_photo_step(id, 0).await });
-                            self.eng.changed();
-                            ui.close_menu();
-                        }
-                        if ui.button("Remove photo").clicked() {
-                            self.photo_action(p.id, true);
+                        if ui.button("Export Photo…").clicked() {
+                            self.export_photo(ui.ctx(), p);
                             ui.close_menu();
                         }
                     });
@@ -1993,7 +2040,7 @@ impl App {
     }
 
     /// Photos share one area: a single photo fills it, more become a grid.
-    /// Click one for the full-size viewer.
+    /// Click one for the full-size viewer. Read-only: photos are changed in Edit.
     fn photos(&mut self, ui: &mut egui::Ui, r: &Recipe, w: f32) {
         // Step photos are shown with their steps, not here.
         let ordinary: Vec<crate::model::Photo> = r.photos.iter().filter(|p| p.step == 0).cloned().collect();
@@ -2032,12 +2079,8 @@ impl App {
                             self.lightbox = Some(p.id);
                         }
                         resp.context_menu(|ui| {
-                            if !p.is_cover && ui.button("Use as main photo").clicked() {
-                                self.photo_action(p.id, false);
-                                ui.close_menu();
-                            }
-                            if ui.button("Remove photo").clicked() {
-                                self.photo_action(p.id, true);
+                            if ui.button("Export Photo…").clicked() {
+                                self.export_photo(ui.ctx(), p);
                                 ui.close_menu();
                             }
                         });
@@ -2046,11 +2089,290 @@ impl App {
                 ui.add_space(gap);
             }
         }
+        if n > 0 {
+            ui.add_space(10.0);
+        }
+    }
+
+    /// A photo's picture or place changed: drop its cached images and redraw.
+    fn photo_changed(&mut self, id: i64) {
+        self.textures.remove(&(id, true));
+        self.textures.remove(&(id, false));
+        self.eng.changed();
+    }
+
+    /// Move a photo to a step (0 = an ordinary photo), with Undo.
+    fn move_photo(&mut self, p: &crate::model::Photo, step: i64) {
+        let (eng, id) = (self.eng.clone(), p.id);
+        match self.block(async move { eng.db.set_photo_step(id, step).await }) {
+            Ok(()) => {
+                let text = if step == 0 { "Made it an ordinary photo".to_string() } else { format!("Moved the photo to step {step}") };
+                self.undo = Some((Undo::Photo(text, PhotoUndo::Step { id, step: p.step, was_cover: p.is_cover }), Instant::now()));
+            }
+            Err(e) => self.toast(e.to_string(), true),
+        }
+        self.photo_changed(id);
+    }
+
+    /// Make a photo the main one (it leaves its step), with Undo.
+    fn make_main(&mut self, p: &crate::model::Photo, prev: Option<i64>) {
+        let (eng, id) = (self.eng.clone(), p.id);
+        match self.block(async move { eng.db.set_cover(id).await }) {
+            Ok(()) => self.undo = Some((Undo::Photo("Main photo changed".into(), PhotoUndo::Main { id, prev, step: p.step }), Instant::now())),
+            Err(e) => self.toast(e.to_string(), true),
+        }
+        self.photo_changed(id);
+    }
+
+    /// Remove a photo at once, with Undo.
+    fn remove_photo(&mut self, id: i64) {
+        let eng = self.eng.clone();
+        let res = self.block(async move {
+            let full = eng.db.photo_full(id).await?;
+            eng.db.delete_photo(id).await?;
+            Ok::<_, anyhow::Error>(full)
+        });
+        match res {
+            Ok(Some((recipe_id, mime, data, step, is_cover))) => {
+                self.undo = Some((Undo::Photo("Photo removed".into(), PhotoUndo::Removed { recipe_id, mime, data, step, is_cover }), Instant::now()));
+            }
+            Ok(None) => {}
+            Err(e) => self.toast(e.to_string(), true),
+        }
+        self.photo_changed(id);
+    }
+
+    fn undo_photo(&mut self, how: PhotoUndo) {
+        let eng = self.eng.clone();
+        let id = match &how {
+            PhotoUndo::Step { id, .. } | PhotoUndo::Cropped { id, .. } | PhotoUndo::Main { id, .. } => *id,
+            PhotoUndo::Removed { .. } => 0,
+        };
+        let res = self.block(async move {
+            match how {
+                PhotoUndo::Step { id, step, was_cover } => {
+                    if was_cover { eng.db.set_cover(id).await } else { eng.db.set_photo_step(id, step).await }
+                }
+                PhotoUndo::Removed { recipe_id, mime, data, step, is_cover } => eng.db.restore_photo(recipe_id, &mime, data, step, is_cover).await.map(|_| ()),
+                PhotoUndo::Cropped { id, mime, data } => eng.db.replace_photo(id, &mime, data).await,
+                PhotoUndo::Main { id, prev, step } => {
+                    if step > 0 {
+                        eng.db.set_photo_step(id, step).await?;
+                    }
+                    match prev {
+                        Some(prev) => eng.db.set_cover(prev).await,
+                        None => Ok(()),
+                    }
+                }
+            }
+        });
+        if let Err(e) = res {
+            self.toast(format!("Couldn't undo: {e}"), true);
+        }
+        self.photo_changed(id);
+    }
+
+    /// Save one photo as a file, as it's stored.
+    fn export_photo(&mut self, ctx: &egui::Context, p: &crate::model::Photo) {
+        let title = self.recipe.as_ref().map(|r| safe_filename(&r.draft.title)).unwrap_or_else(|| "Photo".into());
+        let id = p.id;
+        let name = if p.step > 0 { format!("{title} - step {}", p.step) } else { title };
+        let eng = self.eng.clone();
+        let mime = self.block(async move { eng.db.photo_full(id).await }).ok().flatten().map(|f| f.1).unwrap_or_default();
+        let ext = match mime.as_str() {
+            "image/png" => "png",
+            "image/webp" => "webp",
+            "image/gif" => "gif",
+            _ => "jpg",
+        };
+        let file = format!("{name}.{ext}");
+        let dialog = move || rfd::FileDialog::new().set_file_name(&file).add_filter("Picture", &[ext]).save_file();
+        ask(&self.tx, ctx, dialog, move |app, _, path| {
+            let eng = app.eng.clone();
+            app.background(async move {
+                let bytes = eng.db.photo(id).await?.ok_or_else(|| anyhow::anyhow!("The photo is gone"))?;
+                std::fs::write(&path, bytes).map_err(|e| anyhow::anyhow!("Couldn't save: {e}"))?;
+                Ok((format!("Saved {}", path.file_name().unwrap_or_default().to_string_lossy()), None))
+            });
+        });
+    }
+
+    /// The Photos part of Edit: every photo, labelled Main or Step n.
+    /// Right-click for Crop, Use as Main Photo, Move to Step and Remove.
+    fn edit_photos(&mut self, ui: &mut egui::Ui, r: &Recipe, steps: &[String]) {
+        let order = photo_order(r);
+        let tile = Vec2::new(150.0, 112.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+            for p in &order {
+                let (rect, resp) = ui.allocate_exact_size(tile, Sense::click());
+                let resp = resp.on_hover_cursor(CursorIcon::ZoomIn).on_hover_text("Right-click for Crop, Main Photo, Step and Remove");
+                match self.texture(ui.ctx(), p.id, true) {
+                    Some(t) => {
+                        let uv = cover_uv(t.size_vec2(), rect.size());
+                        egui::Image::new(&t).uv(uv).corner_radius(CornerRadius::same(6)).paint_at(ui, rect);
+                    }
+                    None => {
+                        ui.painter().rect_filled(rect, CornerRadius::same(6), CREAM);
+                    }
+                }
+                let badge = if p.step > 0 { Some(format!("Step {}", p.step)) } else if p.is_cover { Some("Main".to_string()) } else { None };
+                if let Some(b) = badge {
+                    let br = egui::Rect::from_min_size(rect.min + Vec2::new(6.0, 6.0), Vec2::new(8.0 + 7.0 * b.len() as f32, 20.0));
+                    ui.painter().rect_filled(br, CornerRadius::same(10), BROWN.gamma_multiply(0.9));
+                    ui.painter().text(br.center(), Align2::CENTER_CENTER, b, bold(11.5), Color32::WHITE);
+                }
+                if resp.hovered() {
+                    ui.painter().rect_stroke(rect, CornerRadius::same(6), Stroke::new(2.0_f32, BROWN), egui::StrokeKind::Inside);
+                }
+                if resp.clicked() {
+                    self.lightbox = Some(p.id);
+                }
+                resp.context_menu(|ui| {
+                    if ui.button("Crop…").clicked() {
+                        self.crop = Some(CropState { id: p.id, sel: None, anchor: None });
+                        ui.close_menu();
+                    }
+                    if !(p.is_cover && p.step == 0) && ui.button("Use as Main Photo").clicked() {
+                        let prev = order.iter().find(|q| q.is_cover).map(|q| q.id);
+                        self.make_main(p, prev);
+                        ui.close_menu();
+                    }
+                    if !steps.is_empty() {
+                        ui.menu_button("Move to Step", |ui| {
+                            if p.step != 0 && ui.button("None (an ordinary photo)").clicked() {
+                                self.move_photo(p, 0);
+                                ui.close_menu();
+                            }
+                            for (i, text) in steps.iter().enumerate() {
+                                let n = i as i64 + 1;
+                                let short: String = text.chars().take(40).collect();
+                                let label = format!("{n}. {short}{}", if text.chars().count() > 40 { "…" } else { "" });
+                                if ui.add_enabled(p.step != n, egui::Button::new(label)).clicked() {
+                                    self.move_photo(p, n);
+                                    ui.close_menu();
+                                }
+                            }
+                        });
+                    }
+                    ui.separator();
+                    if ui.button("Remove Photo").clicked() {
+                        self.remove_photo(p.id);
+                        ui.close_menu();
+                    }
+                });
+            }
+        });
+        if !order.is_empty() {
+            ui.add_space(6.0);
+        }
+        let id = r.id;
         if ui.button("+ Add Photos…").on_hover_text("Or drag pictures onto the window").clicked() {
-            let id = r.id;
             ask(&self.tx, ui.ctx(), pick_pictures, move |app, _, files| app.add_photos(id, files));
         }
-        ui.add_space(10.0);
+    }
+
+    /// Crop window: drag a box on the photo, then Apply or Cancel.
+    fn crop_view(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.crop.as_ref().map(|c| c.id) else { return };
+        let tex = self.texture(ctx, id, false);
+        let (mut apply, mut cancel) = (false, false);
+        let screen = ctx.screen_rect();
+        ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, egui::Id::new("dim")))
+            .rect_filled(screen, CornerRadius::ZERO, Color32::from_black_alpha(60));
+        egui::Window::new("Crop Photo").collapsible(false).resizable(false).order(egui::Order::Foreground).anchor(Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            let Some(c) = self.crop.as_mut() else { return };
+            match &tex {
+                None => {
+                    ui.add_space(40.0);
+                    ui.label(RichText::new("Loading…").color(MUTED));
+                    ui.add_space(40.0);
+                }
+                Some(t) => {
+                    ui.label(RichText::new("Drag a box around the part to keep.").color(MUTED));
+                    ui.add_space(6.0);
+                    let size = t.size_vec2();
+                    let fit = ((screen.width() - 120.0).min(900.0) / size.x).min((screen.height() - 220.0).min(700.0) / size.y);
+                    let (rect, resp) = ui.allocate_exact_size(size * fit, Sense::drag());
+                    let resp = resp.on_hover_cursor(CursorIcon::Crosshair);
+                    egui::Image::new(t).paint_at(ui, rect);
+                    let to_frac = |p: Pos2| {
+                        let v = (p - rect.min) / rect.size();
+                        Pos2::new(v.x.clamp(0.0, 1.0), v.y.clamp(0.0, 1.0))
+                    };
+                    if resp.drag_started() {
+                        c.anchor = resp.interact_pointer_pos().map(to_frac);
+                        c.sel = None;
+                    }
+                    if resp.dragged() {
+                        if let (Some(a), Some(p)) = (c.anchor, resp.interact_pointer_pos()) {
+                            c.sel = Some(egui::Rect::from_two_pos(a, to_frac(p)));
+                        }
+                    }
+                    if resp.drag_stopped() {
+                        c.anchor = None;
+                    }
+                    if let Some(sel) = c.sel {
+                        let box_ = egui::Rect::from_min_max(rect.min + sel.min.to_vec2() * rect.size(), rect.min + sel.max.to_vec2() * rect.size());
+                        let shade = Color32::from_black_alpha(130);
+                        let p = ui.painter();
+                        p.rect_filled(egui::Rect::from_min_max(rect.min, Pos2::new(rect.max.x, box_.min.y)), CornerRadius::ZERO, shade);
+                        p.rect_filled(egui::Rect::from_min_max(Pos2::new(rect.min.x, box_.max.y), rect.max), CornerRadius::ZERO, shade);
+                        p.rect_filled(egui::Rect::from_min_max(Pos2::new(rect.min.x, box_.min.y), Pos2::new(box_.min.x, box_.max.y)), CornerRadius::ZERO, shade);
+                        p.rect_filled(egui::Rect::from_min_max(Pos2::new(box_.max.x, box_.min.y), Pos2::new(rect.max.x, box_.max.y)), CornerRadius::ZERO, shade);
+                        p.rect_stroke(box_, CornerRadius::ZERO, Stroke::new(2.0_f32, Color32::WHITE), egui::StrokeKind::Outside);
+                    }
+                }
+            }
+            ui.add_space(8.0);
+            let usable = c.sel.is_some_and(|s| s.width() > 0.02 && s.height() > 0.02);
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    apply = ui.add_enabled(usable, egui::Button::new(RichText::new("Apply").color(Color32::WHITE)).fill(BROWN)).clicked();
+                    cancel = ui.button("Cancel").clicked();
+                });
+            });
+        });
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            cancel = true;
+        }
+        if apply {
+            if let Some(sel) = self.crop.as_ref().and_then(|c| c.sel) {
+                self.apply_crop(id, sel);
+            }
+            cancel = true;
+        }
+        if cancel {
+            self.crop = None;
+        }
+    }
+
+    /// Cut the full-size photo to `sel` (fractions of the picture) and store it.
+    fn apply_crop(&mut self, id: i64, sel: egui::Rect) {
+        let eng = self.eng.clone();
+        let res = self.block(async move {
+            let (_, old_mime, bytes, _, _) = eng.db.photo_full(id).await?.ok_or_else(|| anyhow::anyhow!("The photo is gone"))?;
+            let old = bytes.clone();
+            let out = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<u8>> {
+                let img = image25::load_from_memory(&bytes)?;
+                let (w, h) = (img.width() as f32, img.height() as f32);
+                let x = (sel.min.x * w).round() as u32;
+                let y = (sel.min.y * h).round() as u32;
+                let cw = ((sel.width() * w).round() as u32).clamp(1, img.width() - x.min(img.width() - 1));
+                let ch = ((sel.height() * h).round() as u32).clamp(1, img.height() - y.min(img.height() - 1));
+                crate::photos::to_jpeg(&img.crop_imm(x, y, cw, ch), 4000)
+            })
+            .await??;
+            eng.db.replace_photo(id, "image/jpeg", out).await?;
+            Ok::<_, anyhow::Error>((old_mime, old))
+        });
+        match res {
+            Ok((mime, data)) => {
+                self.photo_changed(id);
+                self.undo = Some((Undo::Photo("Photo cropped".into(), PhotoUndo::Cropped { id, mime, data }), Instant::now()));
+            }
+            Err(e) => self.toast(format!("Couldn't crop: {e}"), true),
+        }
     }
 
     /// Full-size photo viewer with next/previous: ordinary photos first, then
@@ -2069,14 +2391,12 @@ impl App {
         let n = order.len();
         let idx = order.iter().position(|p| p.id == want).unwrap_or(0);
         let photo = order[idx].clone();
-        let steps = crate::ai::steps(&r.draft.instructions);
         let (left, right, esc) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowLeft), i.key_pressed(egui::Key::ArrowRight), i.key_pressed(egui::Key::Escape)));
         let mut next = Some(idx);
         if left && n > 1 { next = Some((idx + n - 1) % n); }
         if right && n > 1 { next = Some((idx + 1) % n); }
         if esc { next = None; }
         let mut close = esc;
-        let mut move_to: Option<i64> = None;
 
         let screen = ctx.screen_rect();
         let tex = self.texture(ctx, photo.id, false);
@@ -2116,37 +2436,13 @@ impl App {
                         ui.label(RichText::new(format!("{} of {n}", idx + 1)).color(Color32::WHITE));
                         ui.add_space(12.0);
                     }
-                    // Which step this photo goes with.
-                    if !steps.is_empty() {
-                        ui.label(RichText::new("Step").color(Color32::WHITE));
-                        let shown = if photo.step == 0 { "None".to_string() } else { format!("{}", photo.step) };
-                        egui::ComboBox::from_id_salt(("photo-step", photo.id)).selected_text(shown).width(70.0).show_ui(ui, |ui| {
-                            if ui.selectable_label(photo.step == 0, "None (an ordinary photo)").clicked() && photo.step != 0 {
-                                move_to = Some(0);
-                            }
-                            for (i, s) in steps.iter().enumerate() {
-                                let n = i as i64 + 1;
-                                let short: String = s.chars().take(48).collect();
-                                let label = format!("{n}. {short}{}", if s.chars().count() > 48 { "…" } else { "" });
-                                if ui.selectable_label(photo.step == n, label).clicked() && photo.step != n {
-                                    move_to = Some(n);
-                                }
-                            }
-                        });
+                    let what = if photo.step > 0 { format!("Step {}", photo.step) } else if photo.is_cover { "Main photo".into() } else { String::new() };
+                    if !what.is_empty() {
+                        ui.label(RichText::new(what).color(Color32::from_gray(200)));
                         ui.add_space(12.0);
                     }
-                    if photo.step == 0 {
-                        if !photo.is_cover && ui.button("Use as Main Photo").clicked() {
-                            self.photo_action(photo.id, false);
-                        }
-                        if photo.is_cover {
-                            ui.label(RichText::new("Main photo").color(Color32::from_gray(200)));
-                        }
-                    }
-                    if ui.button("Remove Photo").clicked() {
-                        self.photo_action(photo.id, true);
-                        next = if n > 1 { Some(if idx + 1 < n { idx + 1 } else { idx - 1 }) } else { None };
-                        close = n <= 1;
+                    if ui.button("Export Photo…").clicked() {
+                        self.export_photo(ui.ctx(), &photo);
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if ui.button("Close").clicked() {
@@ -2156,28 +2452,7 @@ impl App {
                 });
             });
         });
-        if let Some(step) = move_to {
-            let eng = self.eng.clone();
-            let id = photo.id;
-            if let Err(e) = self.block(async move { eng.db.set_photo_step(id, step).await }) {
-                self.toast(e.to_string(), true);
-            }
-            self.eng.changed();
-        }
         self.lightbox = if close { None } else { next.map(|i| order[i].id) };
-    }
-
-    fn photo_action(&mut self, photo_id: i64, delete: bool) {
-        let eng = self.eng.clone();
-        let res = self.block(async move {
-            if delete { eng.db.delete_photo(photo_id).await } else { eng.db.set_cover(photo_id).await }
-        });
-        match res {
-            Ok(()) => {
-                self.eng.changed();
-            }
-            Err(e) => self.toast(e.to_string(), true),
-        }
     }
 
     /// The recipe as PDF bytes, as shown on screen (units included).
@@ -2264,16 +2539,6 @@ impl App {
                 self.checked_label(ui);
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.menu_button("More ▼", |ui| {
-                    if ui.button("Rename…").clicked() {
-                        self.plan_dialog = Some((Some(pid), name.clone(), None));
-                        ui.close_menu();
-                    }
-                    if ui.button("Delete group…").clicked() {
-                        self.confirm_delete_plan = Some((pid, name.clone()));
-                        ui.close_menu();
-                    }
-                });
                 if n > 0 && !self.group_ingredients {
                     self.mode_switch(ui);
                 } else if n > 0 {
@@ -2384,7 +2649,7 @@ impl App {
                     for row in &g.rows {
                         let mut on = self.ing_checked.contains(&row.key);
                         let mut toggled = ui.scope(|ui| plain_checkbox(ui, &mut on, false)).inner.changed();
-                        let listed = self.shop.iter().any(|i| i.key == row.key);
+                        let listed = self.in_shop(&row.key, &row.name);
                         let mut name = LayoutJob::simple(row.name.clone(), bold(14.5), INK, f32::INFINITY);
                         if listed {
                             name.append("on the list", 8.0, TextFormat { font_id: FontId::proportional(12.0), color: OK, ..Default::default() });
@@ -2394,7 +2659,7 @@ impl App {
                             RichText::new(&row.recipes).size(13.5).color(MUTED).into(),
                             RichText::new(&row.total).font(bold(14.5)).color(INK).into(),
                         ];
-                        let label = self.shop_label(&row.key);
+                        let label = self.shop_label(&row.key, &row.name);
                         for (c, cw) in cells.into_iter().zip(cols) {
                             let resp = ui
                                 .allocate_ui(Vec2::new(cw - 10.0, 18.0), |ui| {
@@ -2484,10 +2749,9 @@ impl App {
         let mut remove = None;
         let mut save: Option<(i64, String)> = None;
         let mut merge: Option<(i64, i64)> = None;
-        if items.len() > 1 {
-            ui.label(RichText::new("Same thing under two names? Drag one onto the other to combine them.").size(12.5).color(MUTED));
-            ui.add_space(6.0);
-        }
+        let mut rename: Option<(i64, String)> = None;
+        ui.label(RichText::new("Click a name to change it. Drag one item onto another to combine them.").size(12.5).color(MUTED));
+        ui.add_space(6.0);
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             Frame::new().fill(Color32::WHITE).stroke(Stroke::new(1.0_f32, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::symmetric(14, 10)).show(ui, |ui| {
                 let w = ui.available_width().min(640.0);
@@ -2501,8 +2765,8 @@ impl App {
                 }
                 for (n, it) in items.iter().enumerate() {
                     // The row itself is what's dragged and dropped on; the × and
-                    // the quantity box sit on top of it.
-                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::drag());
+                    // the quantity box sit on top of it. A click renames it.
+                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), Sense::click_and_drag());
                     resp.dnd_set_drag_payload(ShopDrag(it.id));
                     let target = resp.dnd_hover_payload::<ShopDrag>().is_some_and(|d| d.0 != it.id);
                     let bg = if target { Color32::from_rgb(243, 230, 216) } else if n % 2 == 0 { PAPER } else { Color32::WHITE };
@@ -2515,13 +2779,39 @@ impl App {
                             merge = Some((d.0, it.id));
                         }
                     }
-                    let mut name = LayoutJob::simple(it.name.clone(), bold(15.0), INK, qty_x - name_x - 10.0);
-                    name.wrap.max_rows = 1;
-                    let name = ui.fonts(|f| f.layout_job(name));
-                    ui.painter().galley(egui::pos2(rect.min.x + name_x, rect.center().y - name.size().y / 2.0), name, INK);
-                    let resp = resp.on_hover_cursor(CursorIcon::Grab);
-                    if !it.sources.is_empty() {
-                        resp.on_hover_text(format!("{}, for: {}", it.name, it.sources));
+                    if resp.clicked() {
+                        self.shop_rename = Some((it.id, it.name.clone(), true));
+                    }
+                    let renaming = self.shop_rename.as_ref().is_some_and(|r| r.0 == it.id);
+                    if !renaming {
+                        let mut name = LayoutJob::simple(it.name.clone(), bold(15.0), INK, qty_x - name_x - 10.0);
+                        name.wrap.max_rows = 1;
+                        let name = ui.fonts(|f| f.layout_job(name));
+                        ui.painter().galley(egui::pos2(rect.min.x + name_x, rect.center().y - name.size().y / 2.0), name, INK);
+                        let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                        if !it.sources.is_empty() {
+                            resp.on_hover_text(format!("{}, for: {}", it.name, it.sources));
+                        }
+                    } else if let Some((_, text, opened)) = self.shop_rename.as_mut() {
+                        let id = egui::Id::new(("shop-name", it.id));
+                        let at = egui::Rect::from_min_max(egui::pos2(rect.min.x + name_x - 4.0, rect.min.y + 4.0), egui::pos2(rect.min.x + qty_x - 10.0, rect.max.y - 4.0));
+                        let mut cell = ui.new_child(egui::UiBuilder::new().max_rect(at).id_salt(("shop-name-cell", it.id)));
+                        let edit = egui::TextEdit::singleline(text).id(id).font(bold(15.0)).vertical_align(Align::Center);
+                        let r = edit_menu(cell.add_sized(at.size(), edit));
+                        if std::mem::take(opened) {
+                            // Everything selected, so typing replaces it.
+                            let mut st = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+                            let (a, b) = (egui::text::CCursor::new(0), egui::text::CCursor::new(text.chars().count()));
+                            st.cursor.set_char_range(Some(egui::text::CCursorRange::two(a, b)));
+                            st.store(ui.ctx(), id);
+                            r.request_focus();
+                        } else if r.lost_focus() {
+                            let text = text.trim().to_string();
+                            if !text.is_empty() && text != it.name && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                                rename = Some((it.id, text));
+                            }
+                            self.shop_rename = None;
+                        }
                     }
                     let mut row = ui.new_child(egui::UiBuilder::new().max_rect(rect.shrink2(Vec2::new(6.0, 5.0))).id_salt(("shop-row", it.id)).layout(Layout::left_to_right(Align::Center)));
                     if row.small_button("×").on_hover_text("Remove from the list").clicked() {
@@ -2543,6 +2833,19 @@ impl App {
             });
             ui.add_space(20.0);
         });
+        if let Some((id, name)) = rename {
+            // A name that's on the list already: that's combining the two.
+            let key = units::parse(&name).map(|i| i.key).unwrap_or_default();
+            if let Some(other) = items.iter().find(|i| i.id != id && i.is(&key, &name)) {
+                merge = Some((id, other.id));
+            } else {
+                let eng = self.eng.clone();
+                if let Err(e) = self.block(async move { eng.db.shop_rename(id, &name).await }) {
+                    self.toast(format!("Couldn't rename it: {e}"), true);
+                }
+                self.eng.changed();
+            }
+        }
         if let Some((from, into)) = merge {
             let find = |id| items.iter().find(|i| i.id == id).cloned();
             if let (Some(from), Some(into)) = (find(from), find(into)) {
@@ -2596,7 +2899,8 @@ impl App {
         let mut save = false;
         let mut cancel = false;
         ui.horizontal(|ui| {
-            cancel = ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape));
+            let esc = self.crop.is_none() && self.lightbox.is_none() && ui.input(|i| i.key_pressed(egui::Key::Escape));
+            cancel = ui.button("Cancel").clicked() || esc;
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 save = ui.add(egui::Button::new(RichText::new("Save").color(Color32::WHITE)).fill(BROWN)).clicked()
                     || ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::S));
@@ -2605,7 +2909,8 @@ impl App {
         ui.add_space(10.0);
         let cats: Vec<String> = self.categories.iter().map(|c| c.0.clone()).collect();
         let cuis: Vec<String> = self.cuisines.iter().map(|c| c.0.clone()).collect();
-        let Some(e) = self.editing.as_mut() else { return };
+        let Some(mut e) = self.editing.take() else { return };
+        let recipe = self.recipe.clone().filter(|r| r.id == id);
         egui::ScrollArea::vertical().auto_shrink([false; 2]).show(ui, |ui| {
             let width = ui.available_width().min(860.0);
             let margin = ((ui.available_width() - width) / 2.0).max(0.0);
@@ -2626,6 +2931,10 @@ impl App {
                             field(&mut c[0], "Source", Some("not printed"), |ui| edit_menu(ui.add(egui::TextEdit::singleline(&mut e.source).desired_width(f32::INFINITY))));
                             field(&mut c[1], "Search tags", Some("internal, comma separated"), |ui| edit_menu(ui.add(egui::TextEdit::singleline(&mut e.tags).desired_width(f32::INFINITY))));
                         });
+                        if let Some(r) = recipe.as_ref() {
+                            let steps = crate::ai::steps(&e.instructions);
+                            field(ui, "Photos", Some("changes here take effect at once; right-click a photo"), |ui| self.edit_photos(ui, r, &steps));
+                        }
                         field(ui, "Facts bar", Some("oven, times, yield… shown under the title"), |ui| {
                             let mut remove = None;
                             for (i, (l, v)) in e.facts.iter_mut().enumerate() {
@@ -2657,6 +2966,10 @@ impl App {
             });
         });
 
+        // A photo menu can close the recipe (e.g. it was deleted meanwhile).
+        if self.selected == Some(id) {
+            self.editing = Some(e);
+        }
         if cancel {
             self.editing = None;
         }
@@ -2797,7 +3110,9 @@ impl App {
             });
             match choice {
                 1 => {
-                    if let Some(id) = self.selected {
+                    // Photos are an edit, so open Edit with them.
+                    if let (Some(id), Some(r)) = (self.selected, self.recipe.clone()) {
+                        self.editing = Some(EditState::from(&r));
                         self.add_photos(id, paths);
                     }
                     self.drop_choice = None;
@@ -2892,6 +3207,47 @@ impl App {
             }
         }
 
+        if let Some(path) = self.confirm_restore.clone() {
+            let mut close = !self.restoring && ctx.input(|i| i.key_pressed(egui::Key::Escape));
+            let mut go = false;
+            modal(ctx, "Restore from this backup?", |ui| {
+                ui.label(RichText::new(path.file_name().unwrap_or_default().to_string_lossy()).font(bold(14.5)));
+                ui.add_space(4.0);
+                ui.label("Everything in your recipe box now is replaced by what's in the backup. What you have now is backed up first, and Recipe Box restarts.");
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if self.restoring {
+                        ui.add(egui::Spinner::new().size(14.0).color(BROWN));
+                        ui.label(RichText::new("Restoring…").color(MUTED));
+                        return;
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        go = ui.add(egui::Button::new(RichText::new("Restore").color(Color32::WHITE)).fill(ERR)).clicked();
+                        close |= ui.button("Cancel").clicked();
+                    });
+                });
+            });
+            if close {
+                self.confirm_restore = None;
+            }
+            if go {
+                self.restoring = true;
+                let (eng, tx, ctx) = (self.eng.clone(), self.tx.clone(), ctx.clone());
+                self.eng.rt.spawn(async move {
+                    let res = crate::startup::restore(&eng.db, &path, crate::startup::STEPS, &crate::startup::backup_dir()).await;
+                    let _ = tx.send(Msg::Answer(Box::new(move |app, ctx| match res {
+                        Ok(_) => restart(ctx),
+                        Err(e) => {
+                            app.restoring = false;
+                            app.confirm_restore = None;
+                            app.toast(format!("{e:#}"), true);
+                        }
+                    })));
+                    ctx.request_repaint();
+                });
+            }
+        }
+
         if self.confirm_clear {
             let mut close = ctx.input(|i| i.key_pressed(egui::Key::Escape));
             modal(ctx, "Clear the shopping list?", |ui| {
@@ -2969,7 +3325,7 @@ impl App {
         let mut pull: Option<String> = None;
         let mut test = false;
         let mut switch = false;
-        let mut file_action = 0; // 1 export, 2 import, 3 process, 4 export settings, 5 import settings
+        let mut file_action = 0; // 1 export, 2 import, 3 process, 4 export settings, 5 import settings, 6 back up, 7 restore
         let Some(f) = self.settings.as_mut() else { return };
         let busy = f.busy.is_some();
 
@@ -3282,6 +3638,21 @@ impl App {
 
                     ui.add_space(10.0);
                     ui.separator();
+                    // ---- Backup ----
+                    ui.label(RichText::new("Backup").font(bold(16.0)).color(BROWN));
+                    ui.label(
+                        RichText::new("Everything in one file: recipes, photos, groups, the shopping list and the Recycle Bin. Recipe Box also makes one by itself before it upgrades its database.")
+                            .size(12.5)
+                            .color(MUTED),
+                    );
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        if ui.button("Back Up Now…").clicked() { file_action = 6; }
+                        if ui.button("Restore from Backup…").clicked() { file_action = 7; }
+                    });
+
+                    ui.add_space(10.0);
+                    ui.separator();
                     // ---- Settings file ----
                     ui.label(RichText::new("Settings file").font(bold(16.0)).color(BROWN));
                     ui.label(
@@ -3332,15 +3703,19 @@ impl App {
             self.eng.rt.spawn(async move {
                 let res: anyhow::Result<String> = async {
                     // Long enough to answer macOS's "allow local network" question.
-                    let target = tokio::time::timeout(Duration::from_secs(60), crate::db::Db::connect(&url))
+                    let target = tokio::time::timeout(Duration::from_secs(60), crate::db::Db::open(&url))
                         .await
                         .map_err(|_| anyhow::anyhow!("No answer from the server after a minute."))??;
-                    let there = target.all_ids().await?.len();
+                    let there = crate::startup::look(&target).await?;
                     if !switch {
                         return Ok(format!("Connected. That database has {there} recipe{}.", if there == 1 { "" } else { "s" }));
                     }
+                    // Any upgrade it needs happens after the restart, where questions can be asked.
                     let mut summary = String::from("Switched databases.");
                     if copy {
+                        let target = crate::db::Db::connect(&url).await.map_err(|e| {
+                            anyhow::anyhow!("{e:#}\n\nTo use that database, switch to it without copying your recipes. Recipe Box then upgrades it as it starts.")
+                        })?;
                         let items = crate::transfer::collect(&eng.db, None).await?;
                         let r = crate::transfer::import(&target, &items).await?;
                         summary = format!("Switched databases. Copied recipes: {}.", r.summary());
@@ -3357,6 +3732,9 @@ impl App {
         fn recipe_file() -> rfd::FileDialog {
             rfd::FileDialog::new().add_filter("Recipe Box file", &["export", "import"])
         }
+        fn backup_file() -> rfd::FileDialog {
+            rfd::FileDialog::new().add_filter("Recipe Box backup", &["db"])
+        }
         fn settings_file() -> rfd::FileDialog {
             rfd::FileDialog::new().add_filter("Recipe Box settings", &["toml"])
         }
@@ -3370,6 +3748,31 @@ impl App {
                     Ok(()) => app.toast("Settings saved", false),
                     Err(e) => app.toast(format!("Couldn't save the settings: {e}"), true),
                 },
+            ),
+            6 => ask(
+                &self.tx,
+                ctx,
+                move || {
+                    let name = format!("Recipe Box backup {}.db", chrono::Local::now().format("%Y-%m-%d"));
+                    backup_file().set_file_name(name).set_directory(documents()).save_file()
+                },
+                |app, _, path| {
+                    let eng = app.eng.clone();
+                    app.background(async move {
+                        crate::startup::back_up_now(&eng.db, &path).await?;
+                        Ok(("Backup saved".into(), Some(path)))
+                    });
+                },
+            ),
+            7 => ask(
+                &self.tx,
+                ctx,
+                || {
+                    let auto = crate::startup::backup_dir();
+                    let d = backup_file();
+                    (if auto.is_dir() { d.set_directory(auto) } else { d }).pick_file()
+                },
+                |app, _, path| app.confirm_restore = Some(path),
             ),
             5 => ask(&self.tx, ctx, || settings_file().pick_file(), |app, _, path| app.import_settings(&path)),
             1 => ask(
@@ -3538,6 +3941,7 @@ impl eframe::App for App {
 
         self.dialogs(ctx);
         self.lightbox_view(ctx);
+        self.crop_view(ctx);
         if ctx.input(|i| i.key_pressed(egui::Key::F1)) {
             self.help = Some(None);
         }
@@ -3693,7 +4097,7 @@ fn section(ui: &mut egui::Ui, title: &str) {
 
 /// Ingredient lines; right-click one to put it on the shopping list
 /// (returns the line that was picked).
-fn ingredient_group(ui: &mut egui::Ui, name: &str, items: &[String], on_list: &std::collections::HashSet<String>) -> Option<String> {
+fn ingredient_group(ui: &mut egui::Ui, name: &str, items: &[String], on_list: &[crate::db::ShopItem]) -> Option<String> {
     if !name.is_empty() {
         ui.label(RichText::new(name).font(bold(15.0)).color(INK));
     }
@@ -3707,7 +4111,7 @@ fn ingredient_group(ui: &mut egui::Ui, name: &str, items: &[String], on_list: &s
         let resp = row.response.interact(Sense::click());
         if let Some(ing) = units::parse(it).filter(|i| !i.name.is_empty()) {
             resp.context_menu(|ui| {
-                let label = if on_list.contains(&ing.key) { "Add another to the shopping list" } else { "Add to the shopping list" };
+                let label = if on_list.iter().any(|i| i.is(&ing.key, &ing.name)) { "Add another to the shopping list" } else { "Add to the shopping list" };
                 if ui.button(label).clicked() {
                     picked = Some(it.clone());
                     ui.close_menu();

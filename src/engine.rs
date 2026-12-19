@@ -1407,4 +1407,21 @@ mod typed_tests {
         assert_eq!(find(&back, "caster sugar").unwrap().quantity, "½ cup + 100 g");
         let _ = std::fs::remove_file(path);
     }
+
+    #[tokio::test]
+    async fn renaming_shopping_items() {
+        let (eng, path) = engine("rename", "http://127.0.0.1:9").await;
+        let rind = crate::units::parse("rind of 1 large orange").unwrap();
+        eng.db.shop_add(&rind.name, &rind.key, "1", "Cake", false).await.unwrap();
+        let id = eng.db.shopping().await.unwrap()[0].id;
+        eng.db.shop_rename(id, "Orange").await.unwrap();
+        // From the same recipe again, or a plain orange from another: the same line.
+        eng.db.shop_add(&rind.name, &rind.key, "1", "Cake", false).await.unwrap();
+        eng.db.shop_add("orange", "orange", "2", "Salad", false).await.unwrap();
+        let list = eng.db.shopping().await.unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!((list[0].name.as_str(), list[0].quantity.as_str(), list[0].sources.as_str()), ("Orange", "4", "Cake, Salad"));
+        assert!(list[0].is(&rind.key, &rind.name) && list[0].is("x", "orange") && !list[0].is("lemon", "lemon"));
+        let _ = std::fs::remove_file(path);
+    }
 }

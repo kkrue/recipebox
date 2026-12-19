@@ -27,6 +27,25 @@ impl Kind {
             Kind::Postgres => "PostgreSQL",
         }
     }
+
+    /// Rewrite `?` placeholders for PostgreSQL.
+    pub fn q(self, sql: &str) -> String {
+        if self != Kind::Postgres {
+            return sql.to_string();
+        }
+        let mut out = String::with_capacity(sql.len() + 16);
+        let mut n = 0;
+        for c in sql.chars() {
+            if c == '?' {
+                n += 1;
+                out.push('$');
+                out.push_str(&n.to_string());
+            } else {
+                out.push(c);
+            }
+        }
+        out
+    }
 }
 
 #[derive(Clone)]
@@ -67,7 +86,7 @@ fn now() -> String {
     chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string()
 }
 
-fn s(row: &AnyRow, col: &str) -> String {
+pub fn s(row: &AnyRow, col: &str) -> String {
     // MySQL TEXT columns arrive as bytes through the Any driver; accept both.
     match row.try_get::<Option<String>, _>(col) {
         Ok(v) => v.unwrap_or_default(),
@@ -80,7 +99,7 @@ fn s(row: &AnyRow, col: &str) -> String {
     }
 }
 
-fn i(row: &AnyRow, col: &str) -> i64 {
+pub fn i(row: &AnyRow, col: &str) -> i64 {
     row.try_get::<Option<i64>, _>(col)
         .ok()
         .flatten()
@@ -120,7 +139,22 @@ fn summary(r: &sqlx::any::AnyRow) -> RecipeSummary {
 pub const USER_ENTERED: &str = "User-entered";
 
 impl Db {
+    /// Open a database, first bringing it up to date if needed (startup.rs).
+    /// Says no to changes that need the user's agreement.
     pub async fn connect(url: &str) -> Result<Self> {
+        Self::connect_asking(url, &|_| false).await
+    }
+
+    /// The same, putting such questions to the user.
+    pub async fn connect_asking(url: &str, ask: &(dyn Fn(&str) -> bool + Sync)) -> Result<Self> {
+        let db = Self::open(url).await?;
+        crate::startup::run(&db, &crate::startup::Gate { steps: crate::startup::STEPS, backups: &crate::startup::backup_dir(), ask }).await?;
+        db.drop_processed_originals().await?;
+        Ok(db)
+    }
+
+    /// Just open it, changing nothing.
+    pub async fn open(url: &str) -> Result<Self> {
         install_default_drivers();
         let (kind, url) = if url.starts_with("sqlite:") {
             let u = if url.contains("mode=") {
@@ -139,10 +173,7 @@ impl Db {
             bail!("database_url must start with sqlite:, postgres:, or mysql: (got {url})");
         };
         let pool = Self::open_pool(&url, kind).await?;
-        let db = Db { pool, kind };
-        db.migrate().await?;
-        db.drop_processed_originals().await?;
-        Ok(db)
+        Ok(Db { pool, kind })
     }
 
     /// Open the connection pool. The first time a Mac app reaches a server on
@@ -171,187 +202,12 @@ impl Db {
         }
     }
 
-    /// Rewrite `?` placeholders for PostgreSQL.
     fn q(&self, sql: &str) -> String {
-        if self.kind != Kind::Postgres {
-            return sql.to_string();
-        }
-        let mut out = String::with_capacity(sql.len() + 16);
-        let mut n = 0;
-        for c in sql.chars() {
-            if c == '?' {
-                n += 1;
-                out.push('$');
-                out.push_str(&n.to_string());
-            } else {
-                out.push(c);
-            }
-        }
-        out
+        self.kind.q(sql)
     }
 
     async fn exec(&self, sql: &str) -> Result<AnyQueryResult> {
         Ok(sqlx::query(&self.q(sql)).execute(&self.pool).await?)
-    }
-
-    async fn migrate(&self) -> Result<()> {
-        let stmts: Vec<&str> = match self.kind {
-            Kind::Sqlite => vec![
-                "CREATE TABLE IF NOT EXISTS recipes (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    title TEXT NOT NULL, description TEXT NOT NULL, category TEXT NOT NULL,
-                    cuisine TEXT NOT NULL, tags TEXT NOT NULL, source TEXT NOT NULL,
-                    source_url TEXT NOT NULL, facts TEXT NOT NULL, ingredients TEXT NOT NULL,
-                    instructions TEXT NOT NULL, notes TEXT NOT NULL, raw_text TEXT NOT NULL,
-                    original_name TEXT NOT NULL, original_mime TEXT NOT NULL, original_blob BLOB,
-                    parsed_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'ready', error TEXT NOT NULL DEFAULT '',
-                    origin TEXT NOT NULL DEFAULT '', uid TEXT NOT NULL DEFAULT '')",
-                "CREATE TABLE IF NOT EXISTS photos (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    recipe_id INTEGER NOT NULL, mime TEXT NOT NULL, data BLOB NOT NULL,
-                    is_cover INTEGER NOT NULL, created_at TEXT NOT NULL)",
-                "CREATE INDEX IF NOT EXISTS photos_recipe ON photos(recipe_id)",
-                "CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS plans (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
-                    units TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS plan_recipes (id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    plan_id INTEGER NOT NULL, recipe_id INTEGER NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS shopping (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL,
-                    item_key TEXT NOT NULL, quantity TEXT NOT NULL, sources TEXT NOT NULL, added_at TEXT NOT NULL)",
-            ],
-            Kind::Postgres => vec![
-                "CREATE TABLE IF NOT EXISTS recipes (
-                    id BIGSERIAL PRIMARY KEY,
-                    title TEXT NOT NULL, description TEXT NOT NULL, category TEXT NOT NULL,
-                    cuisine TEXT NOT NULL, tags TEXT NOT NULL, source TEXT NOT NULL,
-                    source_url TEXT NOT NULL, facts TEXT NOT NULL, ingredients TEXT NOT NULL,
-                    instructions TEXT NOT NULL, notes TEXT NOT NULL, raw_text TEXT NOT NULL,
-                    original_name TEXT NOT NULL, original_mime TEXT NOT NULL, original_blob BYTEA,
-                    parsed_by TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
-                    status TEXT NOT NULL DEFAULT 'ready', error TEXT NOT NULL DEFAULT '',
-                    origin TEXT NOT NULL DEFAULT '', uid TEXT NOT NULL DEFAULT '')",
-                "CREATE TABLE IF NOT EXISTS photos (
-                    id BIGSERIAL PRIMARY KEY,
-                    recipe_id BIGINT NOT NULL, mime TEXT NOT NULL, data BYTEA NOT NULL,
-                    is_cover BIGINT NOT NULL, created_at TEXT NOT NULL)",
-                "CREATE INDEX IF NOT EXISTS photos_recipe ON photos(recipe_id)",
-                "CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS plans (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL,
-                    units TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS plan_recipes (id BIGSERIAL PRIMARY KEY,
-                    plan_id BIGINT NOT NULL, recipe_id BIGINT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS shopping (id BIGSERIAL PRIMARY KEY, name TEXT NOT NULL,
-                    item_key TEXT NOT NULL, quantity TEXT NOT NULL, sources TEXT NOT NULL, added_at TEXT NOT NULL)",
-            ],
-            Kind::MySql => vec![
-                "CREATE TABLE IF NOT EXISTS recipes (
-                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    title VARCHAR(500) NOT NULL, description TEXT NOT NULL,
-                    category VARCHAR(200) NOT NULL, cuisine VARCHAR(200) NOT NULL,
-                    tags TEXT NOT NULL, source TEXT NOT NULL, source_url TEXT NOT NULL,
-                    facts TEXT NOT NULL, ingredients MEDIUMTEXT NOT NULL,
-                    instructions MEDIUMTEXT NOT NULL, notes MEDIUMTEXT NOT NULL,
-                    raw_text MEDIUMTEXT NOT NULL, original_name VARCHAR(500) NOT NULL,
-                    original_mime VARCHAR(200) NOT NULL, original_blob LONGBLOB,
-                    parsed_by VARCHAR(200) NOT NULL,
-                    created_at VARCHAR(40) NOT NULL, updated_at VARCHAR(40) NOT NULL,
-                    status VARCHAR(20) NOT NULL DEFAULT 'ready',
-                    error VARCHAR(2000) NOT NULL DEFAULT '',
-                    origin VARCHAR(20) NOT NULL DEFAULT '',
-                    uid VARCHAR(40) NOT NULL DEFAULT ''
-                 ) CHARACTER SET utf8mb4",
-                "CREATE TABLE IF NOT EXISTS photos (
-                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    recipe_id BIGINT NOT NULL, mime VARCHAR(100) NOT NULL, data LONGBLOB NOT NULL,
-                    is_cover BIGINT NOT NULL, created_at VARCHAR(40) NOT NULL,
-                    INDEX photos_recipe (recipe_id))",
-                "CREATE TABLE IF NOT EXISTS settings (k VARCHAR(64) PRIMARY KEY, v TEXT NOT NULL) CHARACTER SET utf8mb4",
-                "CREATE TABLE IF NOT EXISTS plans (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(300) NOT NULL,
-                    units VARCHAR(10) NOT NULL DEFAULT '', created_at VARCHAR(40) NOT NULL) CHARACTER SET utf8mb4",
-                "CREATE TABLE IF NOT EXISTS plan_recipes (id BIGINT AUTO_INCREMENT PRIMARY KEY,
-                    plan_id BIGINT NOT NULL, recipe_id BIGINT NOT NULL)",
-                "CREATE TABLE IF NOT EXISTS shopping (id BIGINT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(300) NOT NULL,
-                    item_key VARCHAR(300) NOT NULL, quantity VARCHAR(500) NOT NULL, sources TEXT NOT NULL,
-                    added_at VARCHAR(40) NOT NULL) CHARACTER SET utf8mb4",
-            ],
-        };
-        for st in stmts {
-            self.exec(st).await?;
-        }
-
-        // Upgrade databases made by the first version (no queue columns).
-        if self.exec("SELECT status FROM recipes WHERE 1 = 0").await.is_err() {
-            let (status, error, origin) = match self.kind {
-                Kind::MySql => (
-                    "VARCHAR(20) NOT NULL DEFAULT 'ready'",
-                    "VARCHAR(2000) NOT NULL DEFAULT ''",
-                    "VARCHAR(20) NOT NULL DEFAULT ''",
-                ),
-                _ => ("TEXT NOT NULL DEFAULT 'ready'", "TEXT NOT NULL DEFAULT ''", "TEXT NOT NULL DEFAULT ''"),
-            };
-            self.exec(&format!("ALTER TABLE recipes ADD COLUMN status {status}")).await?;
-            self.exec(&format!("ALTER TABLE recipes ADD COLUMN error {error}")).await?;
-            self.exec(&format!("ALTER TABLE recipes ADD COLUMN origin {origin}")).await?;
-            // Old rows: work out where they came from; the old default source
-            // (file name / "Pasted text") becomes "User-entered".
-            self.exec("UPDATE recipes SET origin = 'web' WHERE source_url <> ''").await?;
-            self.exec("UPDATE recipes SET origin = 'text' WHERE origin = '' AND original_name = 'pasted.txt'").await?;
-            self.exec("UPDATE recipes SET origin = 'upload' WHERE origin = ''").await?;
-            sqlx::query(&self.q(
-                "UPDATE recipes SET source = ? WHERE origin <> 'web' AND (source = original_name OR source = 'Pasted text' OR source = '')",
-            ))
-            .bind(USER_ENTERED)
-            .execute(&self.pool)
-            .await?;
-        }
-        // Version 3: a permanent id per recipe so files can move between databases.
-        if self.exec("SELECT uid FROM recipes WHERE 1 = 0").await.is_err() {
-            let col = if self.kind == Kind::MySql { "VARCHAR(40) NOT NULL DEFAULT ''" } else { "TEXT NOT NULL DEFAULT ''" };
-            self.exec(&format!("ALTER TABLE recipes ADD COLUMN uid {col}")).await?;
-        }
-        // Version 4: per-recipe measurement choice ('' = app default, 'metric', 'us').
-        if self.exec("SELECT units FROM recipes WHERE 1 = 0").await.is_err() {
-            let col = if self.kind == Kind::MySql { "VARCHAR(10) NOT NULL DEFAULT ''" } else { "TEXT NOT NULL DEFAULT ''" };
-            self.exec(&format!("ALTER TABLE recipes ADD COLUMN units {col}")).await?;
-        }
-        // Version 5: fingerprint of the original file, for spotting duplicates
-        // after the file itself has been thrown away.
-        if self.exec("SELECT original_hash FROM recipes WHERE 1 = 0").await.is_err() {
-            let col = if self.kind == Kind::MySql { "VARCHAR(64) NOT NULL DEFAULT ''" } else { "TEXT NOT NULL DEFAULT ''" };
-            self.exec(&format!("ALTER TABLE recipes ADD COLUMN original_hash {col}")).await?;
-        }
-        // Version 6: step-by-step photos (0 = an ordinary photo, not tied to a step).
-        if self.exec("SELECT step FROM photos WHERE 1 = 0").await.is_err() {
-            let col = if self.kind == Kind::Sqlite { "INTEGER NOT NULL DEFAULT 0" } else { "BIGINT NOT NULL DEFAULT 0" };
-            self.exec(&format!("ALTER TABLE photos ADD COLUMN step {col}")).await?;
-        }
-        // Version 7: the recycle bin. A deleted recipe has status 'deleted'; it
-        // remembers when, and what its status was, so it can be put back.
-        if self.exec("SELECT deleted_at FROM recipes WHERE 1 = 0").await.is_err() {
-            let col = if self.kind == Kind::MySql { "VARCHAR(32) NOT NULL DEFAULT ''" } else { "TEXT NOT NULL DEFAULT ''" };
-            self.exec(&format!("ALTER TABLE recipes ADD COLUMN deleted_at {col}")).await?;
-            self.exec(&format!("ALTER TABLE recipes ADD COLUMN prev_status {col}")).await?;
-        }
-        // Version 8: recipe stubs (1 = incomplete on purpose).
-        if self.exec("SELECT stub FROM recipes WHERE 1 = 0").await.is_err() {
-            let col = if self.kind == Kind::Sqlite { "INTEGER NOT NULL DEFAULT 0" } else { "BIGINT NOT NULL DEFAULT 0" };
-            self.exec(&format!("ALTER TABLE recipes ADD COLUMN stub {col}")).await?;
-        }
-        let missing: Vec<i64> = sqlx::query("SELECT id FROM recipes WHERE uid = ''")
-            .fetch_all(&self.pool)
-            .await?
-            .iter()
-            .map(|r| i(r, "id"))
-            .collect();
-        for id in missing {
-            sqlx::query(&self.q("UPDATE recipes SET uid = ? WHERE id = ?"))
-                .bind(uuid::Uuid::new_v4().to_string())
-                .bind(id)
-                .execute(&self.pool)
-                .await?;
-        }
-        Ok(())
     }
 
     /// Original documents are only needed until a recipe is processed (Re-run AI
@@ -890,7 +746,9 @@ impl Db {
 
     /// Add an item; if it's already on the list, add the quantities together.
     pub async fn shop_add(&self, name: &str, key: &str, quantity: &str, source: &str, liquid: bool) -> Result<()> {
-        let existing = sqlx::query(&self.q("SELECT id, quantity, sources FROM shopping WHERE item_key = ?"))
+        let existing = sqlx::query(&self.q("SELECT id, quantity, sources FROM shopping WHERE item_key = ? OR LOWER(name) = ? ORDER BY CASE WHEN item_key = ? THEN 0 ELSE 1 END LIMIT 1"))
+            .bind(key)
+            .bind(name.to_lowercase()) // one that was renamed to this
             .bind(key)
             .fetch_optional(&self.pool)
             .await?;
@@ -928,6 +786,13 @@ impl Db {
 
     pub async fn shop_set_quantity(&self, id: i64, quantity: &str) -> Result<()> {
         sqlx::query(&self.q("UPDATE shopping SET quantity=? WHERE id=?")).bind(quantity).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
+    /// Change what an item is called on the list. It stays the same ingredient:
+    /// adding that again adds to this item.
+    pub async fn shop_rename(&self, id: i64, name: &str) -> Result<()> {
+        sqlx::query(&self.q("UPDATE shopping SET name=? WHERE id=?")).bind(name).bind(id).execute(&self.pool).await?;
         Ok(())
     }
 
@@ -1180,6 +1045,39 @@ impl Db {
         Ok(row.and_then(|r| r.try_get::<Vec<u8>, _>("data").ok()))
     }
 
+    /// Everything about one photo, so it can be put back after Remove:
+    /// (recipe id, mime, picture, step, is main photo).
+    pub async fn photo_full(&self, id: i64) -> Result<Option<(i64, String, Vec<u8>, i64, bool)>> {
+        let row = sqlx::query(&self.q("SELECT recipe_id, mime, data, step, is_cover FROM photos WHERE id=?")).bind(id).fetch_optional(&self.pool).await?;
+        Ok(row.map(|r| {
+            let data = r.try_get::<Vec<u8>, _>("data").unwrap_or_default();
+            (i(&r, "recipe_id"), s(&r, "mime"), data, i(&r, "step"), i(&r, "is_cover") != 0)
+        }))
+    }
+
+    /// Put a removed photo back (it gets a new id).
+    pub async fn restore_photo(&self, recipe_id: i64, mime: &str, data: Vec<u8>, step: i64, is_cover: bool) -> Result<i64> {
+        let id = self
+            .insert_returning(
+                "INSERT INTO photos (recipe_id, mime, data, is_cover, created_at, step) VALUES (?,?,?,?,?,?)",
+                vec![Bind::I(recipe_id), Bind::S(mime.into()), Bind::B(Some(data)), Bind::I(0), Bind::S(now()), Bind::I(step)],
+                "photos",
+            )
+            .await?;
+        if is_cover {
+            self.set_cover(id).await?;
+        } else {
+            self.ensure_cover(recipe_id).await?;
+        }
+        Ok(id)
+    }
+
+    /// Replace a photo's picture (after cropping), keeping its place and role.
+    pub async fn replace_photo(&self, id: i64, mime: &str, data: Vec<u8>) -> Result<()> {
+        sqlx::query(&self.q("UPDATE photos SET mime=?, data=? WHERE id=?")).bind(mime).bind(data).bind(id).execute(&self.pool).await?;
+        Ok(())
+    }
+
     async fn photo_recipe(&self, id: i64) -> Result<i64> {
         let row = sqlx::query(&self.q("SELECT recipe_id FROM photos WHERE id=?")).bind(id).fetch_one(&self.pool).await?;
         Ok(i(&row, "recipe_id"))
@@ -1216,6 +1114,13 @@ impl Db {
             .fetch_optional(&self.pool)
             .await?;
         Ok(row.and_then(|r| r.try_get::<Vec<u8>, _>("data").ok()))
+    }
+}
+
+impl ShopItem {
+    /// Is this that ingredient, under its own name or one it was given?
+    pub fn is(&self, key: &str, name: &str) -> bool {
+        self.key == key || self.name.to_lowercase() == name.to_lowercase()
     }
 }
 
@@ -1265,6 +1170,42 @@ mod bin_tests {
         assert_eq!(db.purge_deleted(Some("2000-01-01 00:00:00")).await.unwrap(), 0);
         assert_eq!(db.purge_deleted(Some("9999-01-01 00:00:00")).await.unwrap(), 1);
         assert!(db.get(id).await.unwrap().is_none(), "gone for good");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Edit's photo changes and their Undo: move to a step and back, remove
+    /// and restore (main photo kept), crop and restore the old picture.
+    #[tokio::test]
+    async fn photo_undo() {
+        sqlx::any::install_default_drivers();
+        let path = std::env::temp_dir().join(format!("rb-photo-{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let db = Db::connect(&format!("sqlite://{}?mode=rwc", path.display())).await.unwrap();
+        let rid = db.insert_ready(&Draft { title: "Butter Chicken".into(), ..Default::default() }).await.unwrap();
+        let main = db.add_photo(rid, "image/jpeg", vec![1, 2, 3]).await.unwrap();
+        let other = db.add_photo(rid, "image/png", vec![4, 5]).await.unwrap();
+        let step = db.add_step_photo(rid, vec![6], 3).await.unwrap();
+        let get = |id: i64| { let db = &db; async move { db.photo_full(id).await.unwrap().unwrap() } };
+
+        // "Not part of this step", then Undo.
+        db.set_photo_step(step, 0).await.unwrap();
+        assert_eq!(get(step).await.3, 0);
+        db.set_photo_step(step, 3).await.unwrap();
+        assert_eq!(get(step).await.3, 3);
+
+        // Remove the main photo: another one becomes main; Undo makes it main again.
+        let (r, mime, data, st, cover) = get(main).await;
+        assert!(cover);
+        db.delete_photo(main).await.unwrap();
+        assert!(get(other).await.4, "the other photo took over as main");
+        let back = db.restore_photo(r, &mime, data, st, cover).await.unwrap();
+        assert!(get(back).await.4 && !get(other).await.4, "main again after Undo");
+        assert_eq!(get(back).await.2, vec![1, 2, 3]);
+
+        // Crop and Undo.
+        db.replace_photo(other, "image/jpeg", vec![9]).await.unwrap();
+        db.replace_photo(other, "image/png", vec![4, 5]).await.unwrap();
+        assert_eq!((get(other).await.1, get(other).await.2), ("image/png".to_string(), vec![4, 5]));
         let _ = std::fs::remove_file(&path);
     }
 }

@@ -4,20 +4,10 @@ Changes waiting for the next release; they get bundled together.
 
 (Nothing waiting.)
 
+
 ## Fixed, for the next release
 
-- Recipe Box could quit unexpectedly while a file picker (Add Files… and others) was open on a Mac.
-- New recipes typed into the form go through the AI like any other, visibly; Re-run AI works on them too.
-- Failed is only a flag: a failed recipe can be edited and printed, and the flag cleared. Notes can be dismissed.
-- A Re-run AI that doesn't work leaves the recipe as it was, instead of replacing it with the basic parser's version.
-- The toolbar's four buttons are now one Actions menu. Add URL uses the address on the clipboard, and is grayed out when there isn't one.
-- Export Recipe, for one recipe or the ones checked in list view: a zip with a folder per recipe (its data and photos). Import brings them in, with the duplicate check, and never replaces a recipe.
-- Failed recipes can't be added to groups.
-- New Recipe warns about a duplicate title as you type it.
-- Recipe stubs: a checkbox in New Recipe and Edit, "Include stubs" by the search box (off by default), titles in italics. They always show in groups, and the AI leaves them alone.
-- A group opens to its recipes. Its Ingredients view has checkboxes and an Add to Shopping List button.
-- Shopping list: drag one item onto another to combine them, with Undo.
-- Web viewer: groups open to their recipes, and stubs show in italics there.
+(Nothing yet. 0.3.0 released 2026-12-18.)
 
 ## Someday (big; not part of "do the to-do items")
 

@@ -99,7 +99,7 @@ pub fn find(page: &image::DynamicImage) -> Vec<Region> {
         if big_enough && area >= 0.015 && fill >= 0.45 && not_a_strip {
             let to_full = |v: u32| ((v * CELL) as f32 * scale) as u32;
             let r = Region { x: to_full(x0), y: to_full(y0), w: to_full(bw).min(fw - to_full(x0)), h: to_full(bh).min(fh - to_full(y0)) };
-            found.push(tighten(page, r));
+            found.push(tighten(page, cut_at_gaps(page, r)));
         }
     }
     // Reading order: by rows of roughly the same height, then left to right.
@@ -141,6 +141,30 @@ fn erode(m: &[bool], w: u32, h: u32) -> Vec<bool> {
         }
     }
     out
+}
+
+/// Drop text that got joined to a photo: a caption printed right above or
+/// below it (or beside it) merges with the photo in the coarse search, and a
+/// line with a big step number is too dark for `tighten` to trim. A photo has
+/// no row or column that is all paper, so cut at the innermost blank line in
+/// each outer 40%. (A plain "trim light rows" would eat white plates and bowls.)
+fn cut_at_gaps(page: &image::DynamicImage, r: Region) -> Region {
+    let img = page.crop_imm(r.x, r.y, r.w, r.h).to_rgb8();
+    let (w, h) = (img.width(), img.height());
+    if w < 4 || h < 4 {
+        return r;
+    }
+    let row_blank = |y: u32| ((0..w).filter(|&x| inky(img.get_pixel(x, y))).count() as f32) < w as f32 * 0.03;
+    let col_blank = |x: u32| ((0..h).filter(|&y| inky(img.get_pixel(x, y))).count() as f32) < h as f32 * 0.03;
+    let outer = |n: u32| (n as f32 * 0.4) as u32;
+    let top = (0..outer(h)).rev().find(|&y| row_blank(y)).map_or(0, |y| y + 1);
+    let bottom = (h - outer(h)..h).find(|&y| row_blank(y)).unwrap_or(h);
+    let left = (0..outer(w)).rev().find(|&x| col_blank(x)).map_or(0, |x| x + 1);
+    let right = (w - outer(w)..w).find(|&x| col_blank(x)).unwrap_or(w);
+    if bottom <= top || right <= left {
+        return r;
+    }
+    Region { x: r.x + left, y: r.y + top, w: right - left, h: bottom - top }
 }
 
 /// Trim the rough rectangle to the photo's real edges: drop outer rows and
@@ -241,6 +265,45 @@ mod tests {
         assert_eq!(step_for_text("4 Gradually stir in the ginger, chili\npowder, garlic, turmeric, salt, and", &steps), Some(3));
         assert_eq!(step_for_text("1 Cut the eggplants in half\nlengthwise and scoop out most", &steps), Some(0));
         assert_eq!(step_for_text("Nutritional Notes Per Portion Energy 238cal", &steps), None);
+    }
+
+    /// A caption printed tight above a photo, with a big dark step number,
+    /// must not end up in the crop (Balti Butter Chicken, 2026-12-18).
+    #[test]
+    fn caption_above_photo_is_left_out() {
+        let (pw, ph) = (1200u32, 1600u32);
+        let mut page = image::RgbImage::from_pixel(pw, ph, Rgb([250, 248, 244]));
+        // Photo: a mottled orange block, with a white bowl near its bottom.
+        let (px, py, w, hh) = (300u32, 600u32, 520u32, 480u32);
+        for y in py..py + hh {
+            for x in px..px + w {
+                let v = ((x * 7 + y * 13) % 40) as u8;
+                page.put_pixel(x, y, Rgb([200 + v / 2, 90 + v, 40]));
+            }
+        }
+        for y in py + 330..py + 440 {
+            for x in px + 150..px + 380 {
+                page.put_pixel(x, y, Rgb([252, 252, 250]));
+            }
+        }
+        // Caption: two lines of "text" ending 12 px above the photo, the first with a big numeral.
+        for y in py - 70..py - 30 {
+            for x in px..px + 30 {
+                page.put_pixel(x, y, Rgb([20, 20, 20]));
+            }
+        }
+        for (y0, y1) in [(py - 64, py - 46), (py - 30, py - 12)] {
+            for y in y0..y1 {
+                for x in (px + 40..px + w).filter(|x| x % 9 < 6) {
+                    page.put_pixel(x, y, Rgb([30, 30, 30]));
+                }
+            }
+        }
+        let found = find(&image::DynamicImage::ImageRgb8(page));
+        assert_eq!(found.len(), 1, "{found:?}");
+        let r = found[0];
+        assert!(r.y >= py - 3 && r.y <= py + 3, "top should be the photo's edge: {r:?}");
+        assert!(r.y + r.h >= py + hh - 3, "bottom (white bowl) must stay: {r:?}");
     }
 }
 

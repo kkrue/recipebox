@@ -111,17 +111,24 @@ Then, in **Settings → AI**:
 
 ### Photos
 
-- **+ Add Photos…** adds pictures of your own. You can also drop pictures onto the window while a recipe is open; Recipe Box asks whether they're photos of that recipe or new recipes to read. Click a photo to see it full size; use the arrow keys to move between photos.
-- In the full-size view, **Use as Main Photo** picks the photo shown on the card and the PDF, and **Remove Photo** deletes it.
-- **Step-by-step photos** appear under their steps. If one landed on the wrong step, click it and choose the right one from the **Step** menu, or **None** to make it an ordinary photo. You can also give any of your own photos a step the same way. Right-clicking a step photo offers the same choices.
+The recipe page only shows photos. Click one to see it full size (the arrow keys move between photos), and right-click one, or use the button in the full-size view, to **Export Photo…** as a picture file.
+
+Photos are changed in **Edit**, in its **Photos** section. Each one is labelled **Main** or **Step n**. Changes to photos take effect at once, not when you click Save, and each one has an **Undo** for a few seconds afterwards.
+
+- **+ Add Photos…** adds pictures of your own, or drop pictures onto the window while editing. Dropping pictures on a recipe page asks whether they're photos of that recipe (Edit opens with them) or new recipes to read.
+- Right-click a photo for:
+  - **Crop…**: drag a box around the part to keep, then **Apply**. Handy for a step photo that came with a bit of text.
+  - **Use as Main Photo**: the photo shown on the card and the PDF.
+  - **Move to Step**: the step it goes with, or **None** to make it an ordinary photo.
+  - **Remove Photo**.
 
 ## Groups and the shopping list
 
-**Groups** collect recipes for a meal, a holiday or a week's cooking. Click **+ New** under Groups in the sidebar, then add recipes with **Add to Group** on a recipe, by right-clicking a recipe in the list, or by dragging a recipe onto the group's name. The same recipe can be in several groups.
+**Groups** collect recipes for a meal, a holiday or a week's cooking. Click **+ New** under Groups in the sidebar, then add recipes with **Add to Group** on a recipe, by right-clicking a recipe in the list, or by dragging a recipe onto the group's name. The same recipe can be in several groups. Right-click a group's name to rename or delete it.
 
 Click a group to see its recipes. To take one out of the group, right-click it and choose **Remove from Group** (the recipe itself isn't deleted). Switch to **Ingredients** for every ingredient once, sorted, with the recipes that use it and the total amount, in Metric or US. Check the ones you need and click **Add to Shopping List**. Ones marked *on the list* are there already; adding them again adds to the amount. **Print**, **Copy List** and **Export PDF** take the ingredient list elsewhere.
 
-The **Shopping list** is a single list for your next trip to the store. Right-click any ingredient, in a recipe or in a group's ingredient list, and choose **Add to the shopping list** (or **Add another** if it's already there; amounts are added together where they can be). On the shopping list you can change amounts, remove items with ×, drag one item onto another to combine them (caster sugar onto sugar, say: the amounts are added and the name you dropped it on is kept), **Clear List**, and **Print** it with checkboxes.
+The **Shopping list** is a single list for your next trip to the store. Right-click any ingredient, in a recipe or in a group's ingredient list, and choose **Add to the shopping list** (or **Add another** if it's already there; amounts are added together where they can be). On the shopping list you can change amounts, remove items with ×, click a name to change it (from "rind of 1 large orange" to the orange you'll buy; the recipe stays as it is), drag one item onto another to combine them (caster sugar onto sugar, say: the amounts are added and the name you dropped it on is kept), **Clear List**, and **Print** it with checkboxes.
 
 ## Exchanging recipes
 
@@ -137,7 +144,7 @@ Recipe files let you move all your recipes between computers, for example to hel
 2. On the computer with the AI: **Process Recipes for Someone…** opens that file, reads every recipe that needs the AI (including photos of recipe cards), and saves `recipebox.import`.
 3. Back on their computer: **Import Recipes…** opens `recipebox.import`. Their recipes are updated in place, and anything they changed in the meantime is kept.
 
-**Import Recipes…** also simply copies recipes from one Recipe Box to another, and **Export All Recipes…** makes a handy backup.
+**Import Recipes…** also simply copies recipes from one Recipe Box to another, and **Export All Recipes…** puts them all in one file. For a backup, use **Back Up Now…** in Settings instead: it has your groups and shopping list too.
 
 ## Reading recipes on other devices (optional)
 
@@ -154,7 +161,10 @@ Once the server is ready, connect Recipe Box under **Settings → Recipe databas
 - **AI:** described above.
 - **Measurements:** the default units for recipes you haven't set (As written, Metric or US).
 - **Recipe database:** where recipes are kept. The standard choice is a file on this computer. Recipe Box can also use a PostgreSQL or MySQL server, so other computers can share the same recipes, and so the optional web viewer can show them (the viewer needs PostgreSQL). Choose the server type and fill in its details. The eye button shows the password as you type. **Test Connection** checks the server. Tick **Copy my recipes to it** to bring your recipes along, then **Switch to This Database** moves over and restarts Recipe Box. The server password is kept in the system password store, like API keys.
+
+  **If you use a database server, you're largely on your own.** Setting it up, securing it, backing it up and fixing it are up to you. PostgreSQL is the one Recipe Box is used and tested with, and there's a setup script for it. MySQL and MariaDB should work, but they're not tested. If you don't need to share recipes between computers or use the web viewer, stay with the file on this computer: it looks after itself.
 - **Recipe files:** export, import and processing for someone else, described above.
+- **Backup:** **Back Up Now…** saves everything in one file: recipes, photos, groups, the shopping list and the Recycle Bin. **Restore from Backup…** replaces everything you have now with what's in a backup. What you have now is backed up first, then Recipe Box restarts. A backup works with any kind of database, so one made from a server can be restored to a file on your computer.
 - **Settings file:** for moving to a new computer. **Export Settings…** saves your settings (the AI and its model, the database, measurements) to a file. On the new computer, **Import Settings…** reads it. Everything takes effect at once except the database: it's filled in under Recipe database, so you add its password if it has one and click **Switch to This Database**. API keys and passwords are never put in the file, so enter your API key again too.
 
 To keep a copy of your recipes safe off the computer, you can also put the database file itself in a synced folder, such as Google Drive or OneDrive. Choose **This computer (SQLite file)**, click **Choose…**, pick a place in the synced folder, tick **Copy my recipes to it** and click **Switch**. With Google Drive on Windows, use its **Mirror files** setting rather than **Stream files**, so the database is a real file on the computer.
@@ -163,12 +173,17 @@ To keep a copy of your recipes safe off the computer, you can also put the datab
 
 When a new version of Recipe Box is out, it asks once when you open it: **Update Now** or **Not Now**. Update Now downloads it, checks that the download is genuine and complete, and restarts Recipe Box in the new version. Your recipes and settings stay as they are. Not Now asks again the next day.
 
+**When a new version needs to change how recipes are stored,** it does that by itself the first time it starts. It makes a full backup first, and if anything goes wrong it leaves your recipes as they were. The last few of these backups are kept in the `backups` folder next to Recipe Box's settings, where **Restore from Backup…** opens.
+
+**On a database server,** Recipe Box asks before a change that older versions can't handle. Saying yes affects everyone who uses that database: every other computer needs the new version of Recipe Box too, and the web viewer needs its new files copied to the server. Older copies stop and say they need an update, rather than risk damaging anything. A backup made with your server's own tools beforehand is a good idea.
+
 ## Troubleshooting
 
 - **Windows says "Windows protected your PC" when installing.** Recipe Box isn't signed with a paid Microsoft certificate, so Windows warns about it the first time. Click **More info**, then **Run anyway**.
 
 - **"AI: no text model" or "No AI".** Recipe Box can't reach a usable model. For Ollama, check that Ollama is running and that it can see its models (if they live on an external drive, the drive must be connected). For another AI server, check that it's running with a model loaded, and that the address in Settings is right. For Gemini, Claude or ChatGPT, open Settings to see the message, and check the key and your internet connection.
 - **Mac: "macOS may be blocking Recipe Box from your home network".** The first time Recipe Box connects to a database server on your network, macOS asks whether to allow it. Answer **Allow**; Recipe Box keeps trying for a while as you do. If you clicked Don't Allow, turn Recipe Box on in System Settings → Privacy & Security → Local Network.
+- **"This copy is too old to use it."** Another computer has a newer Recipe Box and upgraded the database you share. Nothing is wrong with your recipes: update this copy too. Recipe Box offers to do it if it can.
 - **A recipe says it used the basic parser.** It went in while no AI was available. Fix the AI, then click **Re-run AI**.
 - **Failed.** Open the recipe to see why. It's only a flag: a failed recipe can't go in a group, but you can still edit the recipe (saving clears the flag), or click **Clear** to remove it, or **Try again**. Web sites that block Recipe Box can be added with their Print page instead (see "Adding recipes").
 - **The AI misread something.** Use **Edit**. For badly read scans, try a clearer scan, or a cloud AI, which reads hard pages better.

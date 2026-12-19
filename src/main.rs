@@ -20,6 +20,7 @@ mod photos;
 mod print;
 mod update;
 mod secrets;
+mod startup;
 mod transfer;
 mod units;
 mod web;
@@ -88,14 +89,16 @@ fn main() {
     //   recipebox --export FILE        write all recipes to a recipe file
     //   recipebox --import FILE        merge a recipe file
     //   recipebox --process IN OUT     import IN, run it through the AI, write OUT
-    if matches!(args.get(1).map(String::as_str), Some("--export" | "--import" | "--process" | "--check-duplicate" | "--add" | "--pdf")) {
+    //   recipebox --backup FILE        save everything in the database
+    //   recipebox --restore FILE       replace everything with a backup
+    if matches!(args.get(1).map(String::as_str), Some("--export" | "--import" | "--process" | "--check-duplicate" | "--add" | "--pdf" | "--backup" | "--restore")) {
         std::process::exit(match cli(&args) {
             Ok(msg) => {
                 println!("{msg}");
                 0
             }
             Err(e) => {
-                eprintln!("error: {e}");
+                eprintln!("error: {e:#}");
                 1
             }
         });
@@ -123,11 +126,16 @@ fn main() {
 
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().worker_threads(4).build().expect("tokio runtime");
     let cfg = config::Config::load();
-    let db = match rt.block_on(db::Db::connect(&cfg.database_url)) {
+    // Brings the database up to date first, if it needs it (startup.rs).
+    let db = match rt.block_on(db::Db::connect_asking(&cfg.database_url, &confirm)) {
         Ok(db) => db,
+        Err(e) if e.is::<startup::TooOld>() => {
+            too_old(&rt, &e.to_string());
+            return;
+        }
         Err(e) => {
             fatal(&format!(
-                "Couldn't open the recipe database.\n\n{e}\n\nDatabase: {}\nSettings folder: {}",
+                "Couldn't open the recipe database.\n\n{e:#}\n\nDatabase: {}\nSettings folder: {}",
                 cfg.database_url,
                 config::data_dir().display()
             ));
@@ -161,6 +169,19 @@ fn cli(args: &[String]) -> anyhow::Result<String> {
     let arg = |n: usize| args.get(n).map(std::path::PathBuf::from).ok_or_else(|| anyhow!("missing file name"));
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build()?;
     let cfg = config::Config::load();
+    // These two work even if the database can't be upgraded, or used.
+    if args[1] == "--backup" || args[1] == "--restore" {
+        let file = arg(2)?;
+        return rt.block_on(async {
+            let db = db::Db::open(&cfg.database_url).await.context("opening the database")?;
+            if args[1] == "--backup" {
+                startup::back_up_now(&db, &file).await?;
+                return Ok(format!("saved {}", file.display()));
+            }
+            let was = startup::restore(&db, &file, startup::STEPS, &startup::backup_dir()).await?;
+            Ok(format!("restored {}\nwhat was there before is in {}", file.display(), was.display()))
+        });
+    }
     let db = rt.block_on(db::Db::connect(&cfg.database_url)).context("opening the database")?;
     let eng = engine::Engine::new(db, cfg, rt.handle().clone());
     rt.block_on(async {
@@ -232,6 +253,36 @@ fn app_icon() -> egui::IconData {
     match img {
         Ok(i) => egui::IconData { width: i.width(), height: i.height(), rgba: i.into_raw() },
         Err(_) => egui::IconData::default(),
+    }
+}
+
+/// A yes-or-no question before the window is open.
+fn confirm(question: &str) -> bool {
+    eprintln!("{question}");
+    let answer = rfd::MessageDialog::new()
+        .set_title("Recipe Box")
+        .set_description(question)
+        .set_level(rfd::MessageLevel::Warning)
+        .set_buttons(rfd::MessageButtons::YesNo)
+        .show();
+    answer == rfd::MessageDialogResult::Yes
+}
+
+/// The database was upgraded by a newer Recipe Box: offer to update this one,
+/// since it can't open its window to do that.
+fn too_old(rt: &tokio::runtime::Runtime, msg: &str) {
+    let newer = if update::enabled() { rt.block_on(update::check()).ok().flatten() } else { None };
+    let Some(rel) = newer else { return fatal(msg) };
+    if !confirm(&format!("{msg}\n\nUpdate to version {} now?", rel.version)) {
+        return;
+    }
+    match rt.block_on(update::install(&rel)) {
+        Ok(()) => {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = std::process::Command::new(exe).env("RECIPEBOX_RESTART", "1").spawn();
+            }
+        }
+        Err(e) => fatal(&format!("Couldn't update: {e:#}")),
     }
 }
 

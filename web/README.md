@@ -138,7 +138,7 @@ The web server only needs to run `.php` files with PHP, which a working PHP setu
 - Apache: the included `lib/.htaccess` does it, if your site allows `.htaccess` files.
 - Nginx: add `location ~ /recipes/lib/ { deny all; }`.
 
-To update the viewer later, copy the folder again.
+To update the viewer later, copy the folder again. Do this when you update Recipe Box: a new version sometimes changes how the database is laid out. If the viewer is then too old, it says **"This viewer needs an update"** instead of showing wrong information.
 
 ## Connecting Recipe Box
 
@@ -161,6 +161,7 @@ The viewer shows a short message when it can't reach the database. These are the
 - **"Can't reach the recipe database":** PostgreSQL isn't running, the login in `web.ini` is wrong, or `pg_hba.conf` doesn't allow the viewer. PostgreSQL's log (for example `/var/log/postgresql/`) usually says which.
 - **A blank page or "File not found":** PHP isn't running for that folder, or the PostgreSQL driver isn't installed. `php -m | grep pdo_pgsql` should print `pdo_pgsql`, and your web server's error log will have the details.
 - **Recipe Box can't connect:** check `listen_addresses`, `pg_hba.conf` and any firewall. On a Mac, the first time Recipe Box connects to a device on your network, macOS asks whether to allow it. Allow it, then try again.
+- **"This viewer needs an update":** Recipe Box has upgraded its database. Copy the new `recipes` folder to your web server (see [Installing the viewer](#installing-the-viewer)).
 - **Some recipes are missing:** the viewer shows finished recipes only, not ones still waiting for the AI or ones that failed. Recipe stubs show only in their groups.
 
 Beyond that, you'll need to work with your own system's documentation. See [Before you start](#before-you-start-this-part-is-up-to-you).

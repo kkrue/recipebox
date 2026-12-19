@@ -5,6 +5,9 @@ declare(strict_types=1);
 
 require __DIR__ . '/units.php';
 
+/** The newest database structure this viewer understands (see src/startup.rs in Recipe Box). */
+const VIEWER_VERSION = 8;
+
 /** The login comes from /etc/recipebox/web.ini (outside the web folder). */
 function db(): PDO
 {
@@ -25,6 +28,15 @@ function db(): PDO
         ]);
     } catch (PDOException $e) {
         fail(503, "Can't reach the recipe database", 'Is PostgreSQL running on the server?');
+    }
+    // Recipe Box says here which version a program must understand to use its database.
+    try {
+        $needs = (int) $pdo->query("SELECT v FROM settings WHERE k = 'schema_needs'")->fetchColumn();
+    } catch (PDOException $e) {
+        $needs = 0; // an empty database, or one from before this was kept
+    }
+    if ($needs > VIEWER_VERSION) {
+        fail(503, 'This viewer needs an update', 'Recipe Box has upgraded its database. Copy the new version of the web/recipes folder to this server.');
     }
     return $pdo;
 }

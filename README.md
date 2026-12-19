@@ -18,7 +18,7 @@ The guiding rule: **the app does it, and you fix it if you have to.** It makes i
 - **Duplicate detection** before adding: same file (by fingerprint), same web address, or nearly the same text.
 - **PDF export** of recipe cards, ingredient lists and the shopping list, with or without photos.
 - **Recipe files** to move recipes between computers, including a round trip that lets a computer with an AI process recipes for one without.
-- **Database of your choice:** a local SQLite file by default, or a PostgreSQL or MySQL server so several computers can share the same recipes.
+- **Database of your choice:** a local SQLite file by default, or a database server so several computers can share the same recipes. PostgreSQL is used and tested; MySQL and MariaDB are there but untested. A server is yours to set up and look after.
 - **Optional web viewer:** a small read-only PHP site that shows the recipes from a PostgreSQL server on any phone, tablet or computer, with search, Metric/US, step photos, check-off lists and keep-the-screen-on for cooking. Recipe Box doesn't need it; it's there if you find it useful.
 - **Secrets stay local:** API keys and the database password live in the system password store (macOS Keychain, Windows Credential Manager, Linux Secret Service), never in the database, the settings file or exported recipe files.
 
@@ -125,7 +125,8 @@ src/main.rs      start-up, single-instance lock, command-line tools
 build.rs         Windows only: the program's icon, version details and manifest
 src/gui.rs       the egui interface, including Help (which shows docs/USER_GUIDE.md)
 src/engine.rs    the processing queue, settings, AI status, recipe files
-src/db.rs        storage (SQLite, PostgreSQL, MySQL) and migrations
+src/db.rs        storage (SQLite, PostgreSQL, MySQL)
+src/startup.rs   runs before the window opens: database upgrades, backup and restore
 src/extract.rs   reading documents: PDF, Word (all eras), RTF, ODT, HTML, images
 src/web.rs       fetching web pages and their schema.org recipe data
 src/ai.rs        Ollama, the shared prompt and recipe format, and the no-AI parser
