@@ -14,6 +14,10 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/recipebox "$APP/Contents/MacOS/recipebox"
 cp packaging/Info.plist "$APP/Contents/Info.plist"
+# The version shown in Finder comes from Cargo.toml, so it never falls behind.
+VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+plutil -replace CFBundleShortVersionString -string "$VERSION" "$APP/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$VERSION" "$APP/Contents/Info.plist"
 
 # Icon: render all the sizes macOS wants from the 1024px master.
 ICONSET="build/AppIcon.iconset"
