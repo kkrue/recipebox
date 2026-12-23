@@ -49,6 +49,29 @@ pub struct Engine {
     batch: Mutex<Option<(Vec<i64>, PathBuf, Vec<String>)>>,
     /// Messages for the GUI to show (text, is_error, file to reveal).
     pub notices: Mutex<Vec<(String, bool, Option<PathBuf>)>>,
+    /// Documents that turned out to hold several recipes, waiting for an answer.
+    pub several: Mutex<Vec<Several>>,
+}
+
+/// One document, several recipes: what should become of them?
+#[derive(Clone, Debug)]
+pub struct Several {
+    /// The recipe they're all in now.
+    pub id: i64,
+    /// Each one, already read.
+    pub recipes: Vec<Draft>,
+    text: String,
+    parsed_by: String,
+    photos: Vec<PagePhoto>,
+}
+
+#[derive(Clone, Debug)]
+struct PagePhoto {
+    id: i64,
+    /// The words printed by it.
+    words: String,
+    /// All the text of the page it was on.
+    page: String,
 }
 
 impl Engine {
@@ -65,6 +88,7 @@ impl Engine {
             repaint: Mutex::new(None),
             batch: Mutex::new(None),
             notices: Mutex::new(vec![]),
+            several: Mutex::new(vec![]),
         })
     }
 
@@ -206,6 +230,13 @@ impl Engine {
         c.save()
     }
 
+    /// Change the scanning settings.
+    pub fn set_scan(&self, change: impl FnOnce(&mut Config)) -> Result<()> {
+        let mut c = self.cfg.lock().unwrap();
+        change(&mut c);
+        c.save()
+    }
+
     /// Save a new database address (takes effect after restart).
     pub fn set_database_url(&self, url: &str) -> Result<()> {
         let mut c = self.cfg.lock().unwrap();
@@ -274,6 +305,10 @@ impl Engine {
                 Ok(same_title(&known, &stem))
             }
             Incoming::Url(url) => Ok(same_url(&known, url)),
+            Incoming::Spread { name, pdf } => {
+                let hash = crate::db::file_hash(pdf);
+                Ok(known.iter().find(|k| k.hash == hash).map(|k| k.title.clone()).or_else(|| same_title(&known, name)))
+            }
             Incoming::Recipe(item) => {
                 let m = &item.meta;
                 if let Some((id, _)) = self.db.find_uid(&m.uid).await? {
@@ -315,6 +350,79 @@ impl Engine {
         let id = self.db.enqueue("text", &title, "", "pasted.txt", Some(text.clone().into_bytes()), &text).await?;
         self.kick();
         Ok(id)
+    }
+
+    /// Two flattened pages of a cookbook, as one item.
+    pub async fn add_spread(&self, name: &str, pdf: &[u8]) -> Result<i64> {
+        let id = self.db.enqueue("upload", &name.replace('_', " "), "", &format!("{name}.pdf"), Some(pdf.to_vec()), "").await?;
+        self.kick();
+        Ok(id)
+    }
+
+    /// Give each chosen recipe of a document (by position) its own entry. The
+    /// first takes over the one that's there.
+    pub async fn separate(&self, s: &Several, chosen: &[usize]) -> Result<Vec<i64>> {
+        let r = self.db.get(s.id).await?.ok_or_else(|| anyhow!("That recipe isn't there any more."))?;
+        let mut done: Vec<(i64, &Draft)> = vec![];
+        for d in chosen.iter().filter_map(|i| s.recipes.get(*i)) {
+            let raw = ai::only(&d.title, &s.text);
+            let id = if done.is_empty() { s.id } else { self.db.enqueue_as("processing", &r.origin, &d.title, &r.source_url, &r.original_name, None, &raw).await? };
+            self.db.finish(id, d, &raw, &s.parsed_by).await?;
+            done.push((id, d));
+        }
+        if done.is_empty() {
+            return Ok(vec![]);
+        }
+        // Each photo goes to the recipe on its page, at the step it's printed
+        // by. If the page doesn't settle it, the best-matching step anywhere does.
+        for p in &s.photos {
+            let page = title_key(&p.page);
+            let here: Vec<_> = done.iter().filter(|(_, d)| page.contains(&title_key(&d.title))).collect();
+            let among = if here.len() == 1 { here.clone() } else { done.iter().collect() };
+            let best = among
+                .iter()
+                .filter_map(|(id, d)| crate::photos::step_match(&p.words, &ai::steps(&d.instructions)).map(|(i, fit)| (*id, i as i64 + 1, fit)))
+                .max_by(|a, b| a.2.total_cmp(&b.2));
+            let (id, step) = match best {
+                Some((id, step, _)) => (id, step),
+                None if here.len() == 1 => (here[0].0, 0),
+                None => (s.id, 0),
+            };
+            self.db.move_photo(p.id, id, step).await.ok(); // it may have been deleted meanwhile
+        }
+        for (id, d) in &done {
+            self.flag_duplicate(*id, &d.title).await?;
+        }
+        self.changed();
+        Ok(done.into_iter().map(|d| d.0).collect())
+    }
+
+    /// The recipes in a document, each read on its own, if there's more than
+    /// one. Nothing if there's just one, or it can't tell.
+    async fn read_several(&self, text: &str, file_name: &str) -> Option<(Vec<Draft>, String)> {
+        if ai::is_only(text) || text.split_whitespace().count() < 30 {
+            return None;
+        }
+        let titles = if let Some(cloud) = self.cloud() {
+            cloud.list(&self.cloud_model().await.ok()?, text).await
+        } else {
+            let m = Ai::pick(&self.wanted_models().await.0, &self.ai().models().await.ok()?, false)?;
+            self.ai().list(&m, text).await
+        };
+        let titles = titles.map_err(|e| eprintln!("listing the recipes failed: {e}")).ok()?;
+        if titles.len() < 2 {
+            return None;
+        }
+        let (mut all, mut by) = (vec![], String::new());
+        for t in titles.iter().take(12) {
+            let (d, b) = self.ask_ai(&ai::only(t, text), file_name).await.ok()?;
+            by = b;
+            // A title with no recipe to it (a chapter name, say) doesn't count.
+            if !d.ingredients.trim().is_empty() {
+                all.push(Draft { title: t.clone(), ..d });
+            }
+        }
+        (all.len() > 1).then_some((all, by))
     }
 
     /// Save these recipes to a zip (see transfer.rs). Returns how many.
@@ -741,8 +849,8 @@ impl Engine {
             return self.process_typed(&before).await;
         }
         let mut photo: Option<Vec<u8>> = None;
-        // A scanned page: kept until the end to cut its step-by-step photos out.
-        let mut page: Option<Vec<u8>> = None;
+        // Scanned pages and their text: kept until the end to cut the photos out.
+        let mut pages: Vec<(Vec<u8>, String)> = vec![];
         // The web page a printed PDF came from, read off its footer.
         let mut found_source: Option<String> = None;
         // A file to read: dropped in, or what a web address turned out to be.
@@ -779,6 +887,7 @@ impl Engine {
             } else {
                 vec![]
             };
+            let original = bytes.clone();
             let text = tokio::task::spawn_blocking(move || extract::extract(&name, &bytes)).await?;
             // A PDF with (almost) no text but a page-sized picture is a scan:
             // read it like a photo of the page.
@@ -788,7 +897,16 @@ impl Engine {
                 Err(_) => true,
             };
             let text = match (scanned, pdf_photos.first()) {
-                (true, Some((w, h, img))) if *w >= 800 || *h >= 800 => Ok(extract::Extracted::Image { bytes: img.clone(), mime: "image/png".into() }),
+                (true, Some((w, h, img))) if *w >= 800 || *h >= 800 => {
+                    let found = tokio::task::spawn_blocking(move || extract::pdf_scans(&original)).await.unwrap_or_default();
+                    if found.len() > 1 {
+                        pages = self.read_pages(found).await?;
+                        let all: Vec<&str> = pages.iter().map(|p| p.1.as_str()).filter(|t| !t.is_empty()).collect();
+                        Ok(extract::Extracted::Text(all.join("\n\n")))
+                    } else {
+                        Ok(extract::Extracted::Image { bytes: img.clone(), mime: "image/png".into() })
+                    }
+                }
                 _ => {
                     // Otherwise the biggest picture is the dish: the main photo.
                     if let Some((_, _, img)) = pdf_photos.into_iter().next() {
@@ -805,17 +923,24 @@ impl Engine {
                 }
                 extract::Extracted::Text(t) => t,
                 extract::Extracted::Image { bytes, .. } => {
-                    page = Some(bytes.clone());
                     // Plain JPEG for the vision model, whatever the original format.
-                    let jpg = tokio::task::spawn_blocking(move || normalize_photo(&bytes)).await??;
-                    self.read_image(&jpg).await?
+                    let b = bytes.clone();
+                    let jpg = tokio::task::spawn_blocking(move || normalize_photo(&b)).await??;
+                    let t = self.read_image(&jpg).await?;
+                    pages = vec![(bytes, t.clone())];
+                    t
                 }
             }
         } else {
             text
         };
 
-        let (draft, parsed_by, warning) = match self.ask_ai(&text, &item.original_name).await {
+        let several = self.read_several(&text, &item.original_name).await;
+        let read = match &several {
+            Some((all, by)) => Ok((ai::together(all), by.clone())),
+            None => self.ask_ai(&text, &item.original_name).await,
+        };
+        let (draft, parsed_by, warning) = match read {
             Ok((d, by)) => (d, by, None),
             // Running the AI again on a recipe that's fine mustn't make it worse.
             Err(why) if before.draft.has_recipe() => return self.db.keep(item.id, &unchanged(&why)).await,
@@ -827,8 +952,11 @@ impl Engine {
         };
         // Step photos go in before the recipe is marked ready, so it never
         // shows up without them.
-        if let Some(bytes) = page {
-            self.save_page_photos(item.id, &bytes, &draft.instructions, parsed_by.starts_with("AI")).await;
+        let mut photos = vec![];
+        // A full-page picture goes in first, so it's the main photo.
+        pages.sort_by_key(|p| !p.1.is_empty());
+        for (bytes, words) in &pages {
+            photos.extend(self.save_page_photos(item.id, bytes, words, &draft.instructions, parsed_by.starts_with("AI")).await);
         }
         self.db.finish(item.id, &draft, &text, &parsed_by).await?;
         if let Some(u) = &found_source {
@@ -838,11 +966,59 @@ impl Engine {
             // Keep the recipe, but show why it's rough.
             self.db.set_warning(item.id, &w).await?;
         }
+        self.several.lock().unwrap().retain(|s| s.id != item.id);
+        if let Some((recipes, by)) = several {
+            if photos.is_empty() {
+                // Read before: the photos are at their steps already.
+                let steps = ai::steps(&before.draft.instructions);
+                photos = before.photos.iter().filter(|p| p.step > 0).map(|p| PagePhoto { id: p.id, words: steps.get(p.step as usize - 1).cloned().unwrap_or_default(), page: String::new() }).collect();
+            }
+            if self.batch_active() {
+                let names: Vec<&str> = recipes.iter().map(|d| d.title.as_str()).collect();
+                self.db.set_warning(item.id, &format!("There are {} recipes here: {}. Re-run AI to separate them.", names.len(), names.join(", "))).await?;
+            } else {
+                // The user decides. Meanwhile they're together, so nothing is
+                // lost if there's no answer; Re-run AI asks again.
+                self.several.lock().unwrap().push(Several { id: item.id, recipes, text: text.clone(), parsed_by: by, photos });
+            }
+        }
         self.flag_duplicate(item.id, &draft.title).await?;
         if let Some(p) = photo.and_then(|p| normalize_photo(&p).ok()) {
             self.db.add_photo(item.id, "image/jpeg", p).await?;
         }
         Ok(())
+    }
+
+    /// Read each scanned page. Full-page pictures have no text (and mustn't be
+    /// "read": the AI would make some up). One bad page doesn't spoil the rest.
+    async fn read_pages(&self, found: Vec<Vec<u8>>) -> Result<Vec<(Vec<u8>, String)>> {
+        let mut out = vec![];
+        let mut trouble = None;
+        for bytes in found.into_iter().take(30) {
+            let b = bytes.clone();
+            let (jpg, picture) = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, bool)> {
+                let img = image25::load_from_memory(&b).map_err(|e| anyhow!("Couldn't read that page: {e}"))?;
+                let picture = flatterscan::is_picture(&img.to_rgb8(), None);
+                Ok((normalize_image(img)?, picture))
+            })
+            .await??;
+            let text = if picture {
+                String::new()
+            } else {
+                match self.read_image(&jpg).await {
+                    Ok(t) => t,
+                    Err(e) => {
+                        trouble = Some(e);
+                        String::new()
+                    }
+                }
+            };
+            out.push((bytes, text));
+        }
+        if out.iter().all(|p| p.1.is_empty()) {
+            return Err(trouble.unwrap_or_else(|| anyhow!("There's no text on those pages, only pictures.")));
+        }
+        Ok(out)
     }
 
     /// A typed-in recipe is its own document: the AI reads what's in it now.
@@ -890,7 +1066,17 @@ impl Engine {
     /// Cut the photos out of a scanned page and file each under the step it
     /// shows. Without the AI (or if it can't tell) they're ordinary photos,
     /// and can be moved to their steps by hand. Never fails the import.
-    async fn save_page_photos(&self, id: i64, bytes: &[u8], instructions: &str, ai_ok: bool) {
+    async fn save_page_photos(&self, id: i64, bytes: &[u8], page: &str, instructions: &str, ai_ok: bool) -> Vec<PagePhoto> {
+        let mut saved = vec![];
+        if page.is_empty() {
+            // The whole page is the picture.
+            if let Ok(jpg) = normalize_photo(bytes) {
+                if let Ok(pid) = self.db.add_photo(id, "image/jpeg", jpg).await {
+                    saved.push(PagePhoto { id: pid, words: String::new(), page: String::new() });
+                }
+            }
+            return saved;
+        }
         let b = bytes.to_vec();
         // For each photo: the photo, and the text bands below and above it.
         let found = tokio::task::spawn_blocking(move || -> Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> {
@@ -915,11 +1101,16 @@ impl Engine {
             // The step printed right under the photo (that's where cookbooks put
             // it); failing that, the one just above.
             let mut step = 0;
+            let mut words = String::new();
             if ask {
                 for band in [below, above].into_iter().flatten() {
                     match self.read_image(&band).await {
                         Ok(text) => {
-                            if let Some(i) = crate::photos::step_for_text(&text, &steps) {
+                            let at = crate::photos::step_for_text(&text, &steps);
+                            if at.is_some() || words.is_empty() {
+                                words = text;
+                            }
+                            if let Some(i) = at {
                                 step = i as i64 + 1;
                                 break;
                             }
@@ -929,10 +1120,12 @@ impl Engine {
                 }
             }
             let res = if step > 0 { self.db.add_step_photo(id, jpg, step).await } else { self.db.add_photo(id, "image/jpeg", jpg).await };
-            if let Err(e) = res {
-                eprintln!("couldn't save a photo from the page: {e}");
+            match res {
+                Ok(pid) => saved.push(PagePhoto { id: pid, words, page: page.to_string() }),
+                Err(e) => eprintln!("couldn't save a photo from the page: {e}"),
             }
         }
+        saved
     }
 
 
@@ -1007,6 +1200,8 @@ pub enum Incoming {
     File(PathBuf),
     Url(String),
     Text(String),
+    /// Scans of an open book, already made into flat pages (see spreads.rs).
+    Spread { name: String, pdf: Arc<Vec<u8>> },
     /// One from an Export Recipe file.
     Recipe(Arc<crate::transfer::Item>),
 }
@@ -1171,11 +1366,18 @@ mod typed_tests {
 
     /// An Ollama that answers with one recipe. Returns its address.
     async fn mock_ai(answer: Option<&'static str>) -> String {
+        mock_ai_with(move |_| answer.map(String::from)).await
+    }
+
+    /// The same, with an answer that depends on what was asked.
+    async fn mock_ai_with(answer: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> String {
+        let answer = Arc::new(answer);
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         tokio::spawn(async move {
             while let Ok((mut s, _)) = l.accept().await {
+                let answer = answer.clone();
                 tokio::spawn(async move {
                     let mut req = Vec::new();
                     let mut buf = [0u8; 8192];
@@ -1193,7 +1395,7 @@ mod typed_tests {
                     } else if req.starts_with("POST /api/show") {
                         (200, serde_json::json!({"capabilities": ["completion"]}).to_string())
                     } else {
-                        match answer {
+                        match answer(&req) {
                             Some(a) => (200, serde_json::json!({"message": {"role": "assistant", "content": a}, "done": true}).to_string()),
                             None => (500, "{\"error\":\"out of memory\"}".into()),
                         }
@@ -1223,6 +1425,79 @@ mod typed_tests {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
         panic!("never finished");
+    }
+
+    const TWO: &str = "Lemon Rice\\n\\n- 1 cup rice\\n- 1 lemon\\n\\n1. Boil the rice in plenty of salted water.\\n\\nMint Chutney\\n\\n- 1 bunch mint\\n\\n1. Grind the mint leaves with green chilies. Serve both of them together with plenty of hot bread and butter.";
+
+    fn two_recipes(req: &str) -> Option<String> {
+        let (t, i, s) = if req.contains("ignore the others: Lemon Rice") {
+            ("Lemon Rice", "- 1 cup rice\\n- 1 lemon", "1. Boil the rice in plenty of salted water.")
+        } else if req.contains("ignore the others: Index") {
+            ("Index of Chutneys", "", "")
+        } else if req.contains("ignore the others: Mint Chutney") {
+            ("Mint Chutney", "- 1 bunch mint", "1. Grind the mint leaves with green chilies.")
+        } else {
+            return Some(r#"{"titles": ["Lemon Rice", "Mint Chutney", "Index of Chutneys"]}"#.into());
+        };
+        Some(format!(r#"{{"title":"{t}","category":"Side Dishes","facts":[],"ingredients":"{i}","instructions":"{s}"}}"#))
+    }
+
+    #[tokio::test]
+    async fn several_recipes_are_asked_about_and_separated() {
+        let url = mock_ai_with(two_recipes).await;
+        let (eng, path) = engine("several", &url).await;
+        let id = eng.add_text(&TWO.replace("\\n", "\n")).await.unwrap();
+        eng.start_worker();
+        let r = done(&eng, id).await;
+        assert!(r.draft.ingredients.contains("rice") && r.draft.ingredients.contains("mint"), "together until answered");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let asks = std::mem::take(&mut *eng.several.lock().unwrap());
+        assert_eq!(asks.len(), 1);
+        let mut s = asks[0].clone();
+        assert_eq!(s.recipes.iter().map(|d| d.title.as_str()).collect::<Vec<_>>(), ["Lemon Rice", "Mint Chutney"], "a title without a recipe doesn't count");
+        // Two step photos and a picture of the dish, as a scanned spread would have.
+        let rice = eng.db.add_step_photo(id, vec![1], 1).await.unwrap();
+        let mint = eng.db.add_step_photo(id, vec![2], 2).await.unwrap();
+        let dish = eng.db.add_photo(id, "image/jpeg", vec![3]).await.unwrap();
+        // On the chutney's page, but worded like a step of the rice.
+        let lure = eng.db.add_step_photo(id, vec![4], 1).await.unwrap();
+        s.photos = vec![
+            PagePhoto { id: rice, words: "1 Boil the rice in plenty of".into(), page: "Lemon Rice 1 cup rice".into() },
+            PagePhoto { id: mint, words: "1 Grind the mint leaves with green".into(), page: "Mint Chutney 1 bunch mint".into() },
+            PagePhoto { id: dish, words: String::new(), page: "Mint Chutney 1 bunch mint".into() },
+            PagePhoto { id: lure, words: "1 Boil the rice in plenty of".into(), page: "Mint Chutney 1 bunch mint".into() },
+        ];
+        let ids = eng.separate(&s, &[0, 1]).await.unwrap();
+        assert_eq!((ids.len(), ids[0]), (2, id));
+        let (a, b) = (done(&eng, ids[0]).await, done(&eng, ids[1]).await);
+        assert_eq!((a.draft.title.as_str(), a.draft.ingredients.as_str()), ("Lemon Rice", "- 1 cup rice\n- 1 lemon"));
+        assert_eq!((b.draft.title.as_str(), b.draft.ingredients.as_str()), ("Mint Chutney", "- 1 bunch mint"));
+        assert_eq!(a.photos.iter().map(|p| (p.id, p.step)).collect::<Vec<_>>(), [(rice, 1)]);
+        let mut p: Vec<_> = b.photos.iter().map(|p| (p.id, p.step, p.is_cover)).collect();
+        p.sort();
+        assert_eq!(p, [(mint, 1, false), (dish, 0, true), (lure, 0, false)]);
+        assert!(eng.several.lock().unwrap().is_empty(), "settled: not asked again");
+        // Re-run AI on one of them takes the same recipe, without asking.
+        eng.requeue(b.id).await.unwrap();
+        assert_eq!(done(&eng, b.id).await.draft.title, "Mint Chutney");
+        assert!(eng.several.lock().unwrap().is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn keeping_only_one_drops_the_other() {
+        let url = mock_ai_with(two_recipes).await;
+        let (eng, path) = engine("one", &url).await;
+        let id = eng.add_text(&TWO.replace("\\n", "\n")).await.unwrap();
+        eng.start_worker();
+        done(&eng, id).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let s = eng.several.lock().unwrap().remove(0);
+        eng.separate(&s, &[1]).await.unwrap();
+        let r = done(&eng, id).await;
+        assert_eq!((r.draft.title.as_str(), r.draft.ingredients.as_str()), ("Mint Chutney", "- 1 bunch mint"));
+        assert_eq!(eng.db.all_ids().await.unwrap().len(), 1);
+        let _ = std::fs::remove_file(path);
     }
 
     #[tokio::test]

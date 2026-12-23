@@ -26,6 +26,7 @@ mkdir -p build/windows
 cp "target/$TARGET/release/recipebox.exe" "build/windows/Recipe Box.exe"
 
 echo "Making the installer..."
-(cd packaging && makensis -V2 -DVERSION="$VERSION" windows-installer.nsi)
+# (makensis crashes when no language is set.)
+(cd packaging && LC_ALL=en_US.UTF-8 makensis -V2 -DVERSION="$VERSION" windows-installer.nsi)
 
 ls -lh build/windows

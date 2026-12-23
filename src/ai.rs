@@ -60,7 +60,87 @@ Rules:
 - ingredients: plain text, one ingredient per line starting with "- ". If the recipe groups them (e.g. dough / filling / frosting), put "### Group Name" on its own line before each group.
 - instructions: numbered lines "1. ...", "2. ...". If a step has a short lead-in title, write it as "**Cream butter and sugar.** In a mixing bowl...". If the recipe has sections, "### Section" lines may separate them.
 - notes: tips, variations, storage, or source remarks from the document. Empty string if none.
+- If the document starts with "Take only this recipe", do exactly that: the card is for that recipe alone, and everything that belongs to the others is left out.
 - is_recipe: false if the text is not a recipe at all."####;
+
+/// Asked first, on its own: small models lose track if it's part of the big job.
+pub const LIST: &str = r####"You look through a document and list the recipes in it. Reply with JSON only: {"titles": [...]}.
+
+- One title for each complete, separate recipe, in order, copied as printed.
+- A recipe has its own title and its own ingredient list. Two facing cookbook pages, or a sheet of family recipes, may hold two or more.
+- Most documents hold just one recipe: then list just that one.
+- Parts of a dish are not recipes: its sauce, dough, filling, frosting, topping, garnish. Neither are variations, tips, nutrition notes, chapter names, or dishes that are only mentioned."####;
+
+pub fn list_schema() -> Value {
+    json!({"type": "object", "properties": {"titles": {"type": "array", "items": {"type": "string"}}}, "required": ["titles"], "additionalProperties": false})
+}
+
+/// The reply to LIST, without repeats. Empty if it made no sense.
+pub fn titles_from_reply(reply: &str) -> Vec<String> {
+    let reply = strip_thinking(reply);
+    let (Some(a), Some(b)) = (reply.find('{'), reply.rfind('}')) else { return vec![] };
+    let v: Value = serde_json::from_str(reply.get(a..=b).unwrap_or("")).unwrap_or_default();
+    let mut seen: Vec<String> = vec![];
+    v["titles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|t| t.as_str())
+        .map(|t| t.trim().to_string())
+        .filter(|t| {
+            let k = crate::engine::title_key(t);
+            let new = !k.is_empty() && !seen.contains(&k);
+            seen.push(k);
+            new
+        })
+        .collect()
+}
+
+/// Several recipes on one card, each under its own heading.
+pub fn together(all: &[Draft]) -> Draft {
+    let mut d = all[0].clone();
+    let join = |f: fn(&Draft) -> &str| all.iter().filter(|x| !f(x).trim().is_empty()).map(|x| format!("### {}\n{}", x.title, f(x))).collect::<Vec<_>>().join("\n\n");
+    d.title = all.iter().map(|x| x.title.as_str()).collect::<Vec<_>>().join(" / ");
+    d.description.clear();
+    d.facts.clear();
+    for x in all {
+        d.facts.extend(x.facts.iter().map(|f| Fact { label: format!("{}, {}", x.title, f.label), value: f.value.clone() }));
+        d.tags.extend(x.tags.iter().filter(|t| !all[0].tags.contains(t)).cloned());
+    }
+    d.ingredients = join(|x| &x.ingredients);
+    // Steps keep counting from one recipe to the next, so each has its own number.
+    let mut n = 0;
+    d.instructions = join(|x| &x.instructions)
+        .lines()
+        .map(|l| match l.split_once(['.', ')']) {
+            Some((num, rest)) if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) => {
+                n += 1;
+                format!("{n}.{rest}")
+            }
+            _ => l.to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    d.notes = join(|x| &x.notes);
+    d
+}
+
+/// First line of a document that holds several recipes, once it's settled
+/// which one this is. Kept with the text, so Re-run AI takes the same one.
+const ONLY: &str = "Take only this recipe from the document below, and ignore the others: ";
+
+pub fn only(title: &str, text: &str) -> String {
+    format!("{ONLY}{}\n\n{}", title.replace('\n', " "), whole(text))
+}
+
+/// The document without that line.
+pub fn whole(text: &str) -> &str {
+    if is_only(text) { text.split_once("\n\n").map_or("", |t| t.1) } else { text }
+}
+
+pub fn is_only(text: &str) -> bool {
+    text.starts_with(ONLY)
+}
 
 pub fn schema() -> Value {
     json!({
@@ -249,6 +329,12 @@ impl Ai {
         Ok(t)
     }
 
+    /// The titles of the recipes in a document.
+    pub async fn list(&self, model: &str, text: &str) -> Result<Vec<String>> {
+        let msgs = json!([{"role": "system", "content": LIST}, {"role": "user", "content": format!("Document:\n\n{text}")}]);
+        Ok(titles_from_reply(&self.chat(model, msgs, Some(list_schema())).await?))
+    }
+
     /// Raw text -> standard recipe card.
     pub async fn structure(&self, model: &str, text: &str, file_name: &str) -> Result<Draft> {
         let msgs = json!([
@@ -305,6 +391,13 @@ pub fn draft_from_reply(reply: &str, text: &str, file_name: &str) -> Result<Draf
         }
         d.ingredients = join_wrapped(&d.ingredients, |l| l.starts_with(['-', '*', '•', '#']));
         d.instructions = join_wrapped(&d.instructions, |l| l.starts_with('#') || l.split_once(['.', ')']).is_some_and(|(n, _)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit())));
+        // A heading that only says what the list is (the card has its own).
+        let plain = |t: &str| {
+            let bare = |l: &str| l.starts_with('#') && ["ingredients", "instructions", "directions", "method", "steps"].contains(&l.trim_matches(['#', ' ', ':', '*']).to_lowercase().as_str());
+            t.lines().filter(|l| !bare(l)).collect::<Vec<_>>().join("\n").trim().to_string()
+        };
+        d.ingredients = plain(&d.ingredients);
+        d.instructions = plain(&d.instructions);
         // Models sometimes say "American" or "None" for plain home cooking.
         if ["none", "n/a", "american", "general", "unknown", "home-style"].contains(&d.cuisine.to_lowercase().as_str()) {
             d.cuisine.clear();
@@ -511,5 +604,33 @@ pub fn strip_thinking(reply: &str) -> &str {
     match reply.rfind("</think>") {
         Some(i) => &reply[i + "</think>".len()..],
         None => reply,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn headings_that_say_nothing_are_dropped() {
+        let d = draft_from_reply(r####"{"title":"Soup","ingredients":"### Ingredients\n- 1 leek\n### Topping\n- 1 chive","instructions":"## Method:\n1. Boil."}"####, "", "").unwrap();
+        assert_eq!(d.ingredients, "- 1 leek\n### Topping\n- 1 chive");
+        assert_eq!(d.instructions, "1. Boil.");
+        assert_eq!(whole(&only("Soup", &only("Stew", "text\n\nmore"))), "text\n\nmore");
+    }
+
+    #[test]
+    fn titles_are_listed_once() {
+        assert_eq!(titles_from_reply(r#"Sure! {"titles": ["Lemon Rice", " The Lemon Rice ", "", "Mint Chutney"]}"#), ["Lemon Rice", "Mint Chutney"]);
+        assert!(titles_from_reply("no idea").is_empty());
+    }
+
+    #[test]
+    fn together_keeps_everything_and_counts_on() {
+        let d = |t: &str, i: &str, s: &str| Draft { title: t.into(), ingredients: i.into(), instructions: s.into(), ..Default::default() };
+        let all = together(&[d("Rice", "- 1 cup rice", "1. Boil.\n2. Drain."), d("Chutney", "- 1 bunch mint", "1. Grind.")]);
+        assert_eq!(all.title, "Rice / Chutney");
+        assert_eq!(all.ingredients, "### Rice\n- 1 cup rice\n\n### Chutney\n- 1 bunch mint");
+        assert_eq!(all.instructions, "### Rice\n1. Boil.\n2. Drain.\n\n### Chutney\n3. Grind.");
     }
 }

@@ -269,6 +269,13 @@ impl Db {
     /// Add an item to the import queue. Returns its recipe id; the row shows
     /// in the list right away with status "queued".
     pub async fn enqueue(&self, origin: &str, title: &str, source_url: &str, original_name: &str, original: Option<Vec<u8>>, raw_text: &str) -> Result<i64> {
+        self.enqueue_as("queued", origin, title, source_url, original_name, original, raw_text).await
+    }
+
+    /// The same, with a status: "processing" if the caller finishes it itself
+    /// (after a crash it goes back in the queue, like any other).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn enqueue_as(&self, status: &str, origin: &str, title: &str, source_url: &str, original_name: &str, original: Option<Vec<u8>>, raw_text: &str) -> Result<i64> {
         let t = now();
         let source = if origin == "web" { source_url.to_string() } else { USER_ENTERED.to_string() };
         let hash = original.as_deref().map(file_hash).unwrap_or_default();
@@ -276,7 +283,7 @@ impl Db {
             "INSERT INTO recipes (title, description, category, cuisine, tags, source, source_url,
                facts, ingredients, instructions, notes, raw_text, original_name, original_mime,
                original_blob, parsed_by, created_at, updated_at, status, error, origin, uid, original_hash)
-             VALUES (?,'','','','',?,?,'[]','','','',?,?,?,?,'',?,?,'queued','',?,?,?)",
+             VALUES (?,'','','','',?,?,'[]','','','',?,?,?,?,'',?,?,?,'',?,?,?)",
             vec![
                 Bind::S(title.into()),
                 Bind::S(source),
@@ -287,6 +294,7 @@ impl Db {
                 Bind::B(original),
                 Bind::S(t.clone()),
                 Bind::S(t),
+                Bind::S(status.into()),
                 Bind::S(origin.into()),
                 Bind::S(uuid::Uuid::new_v4().to_string()),
                 Bind::S(hash),
@@ -1081,6 +1089,14 @@ impl Db {
     async fn photo_recipe(&self, id: i64) -> Result<i64> {
         let row = sqlx::query(&self.q("SELECT recipe_id FROM photos WHERE id=?")).bind(id).fetch_one(&self.pool).await?;
         Ok(i(&row, "recipe_id"))
+    }
+
+    /// Give a photo to another recipe (or the same one), at a step or none.
+    pub async fn move_photo(&self, id: i64, recipe_id: i64, step: i64) -> Result<()> {
+        let from = self.photo_recipe(id).await?;
+        sqlx::query(&self.q("UPDATE photos SET recipe_id=?, step=?, is_cover=0 WHERE id=?")).bind(recipe_id).bind(step).bind(id).execute(&self.pool).await?;
+        self.ensure_cover(from).await?;
+        self.ensure_cover(recipe_id).await
     }
 
     pub async fn delete_photo(&self, id: i64) -> Result<()> {

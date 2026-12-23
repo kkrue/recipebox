@@ -399,6 +399,11 @@ pub struct App {
     bin_count: usize,
     bin: Option<Vec<(i64, String, String)>>,
     drop_choice: Option<Vec<PathBuf>>,
+    /// The Scan window, and whether it's showing (closing it keeps its pages).
+    scan: Option<crate::scan_window::ScanWindow>,
+    scan_open: bool,
+    /// Which recipes of a document with several are checked: (recipe id, checks).
+    several_pick: (i64, Vec<bool>),
     /// Things held back for a "might be a duplicate" confirmation: (item, existing title).
     dupes: Vec<(Incoming, String)>,
     /// The photo shown full size (by id).
@@ -468,6 +473,9 @@ impl App {
             bin_count: 0,
             bin: None,
             drop_choice: None,
+            scan: None,
+            scan_open: false,
+            several_pick: (0, vec![]),
             dupes: Vec::new(),
             lightbox: None,
             crop: None,
@@ -1001,15 +1009,114 @@ impl App {
     // ---------- adding ----------
 
     fn add_paths(&mut self, paths: Vec<PathBuf>) {
+        let (pictures, files): (Vec<_>, Vec<_>) = paths.into_iter().partition(|p| crate::extract::is_image(&p.to_string_lossy()));
+        if !files.is_empty() {
+            self.offer_all(files.into_iter().map(Incoming::File).collect());
+        }
+        if pictures.is_empty() {
+            return;
+        }
+        // Scans of an open book are flattened and paired first, in the background.
+        let (tx, eng) = (self.tx.clone(), self.eng.clone());
+        self.eng.rt.spawn(async move {
+            let p = pictures.clone();
+            let items = tokio::task::spawn_blocking(move || crate::spreads::sort(p)).await;
+            let items = items.unwrap_or_else(|_| pictures.into_iter().map(Incoming::File).collect());
+            let _ = tx.send(Msg::Answer(Box::new(move |app, _| app.offer_all(items))));
+            eng.changed();
+        });
+    }
+
+    fn offer_all(&mut self, items: Vec<Incoming>) {
         let mut n = 0;
-        for p in paths {
-            if self.offer(Incoming::File(p)) {
+        for i in items {
+            if self.offer(i) {
                 n += 1;
             }
         }
         if n > 0 {
             self.toast(format!("Added {n} item{} to the queue", if n == 1 { "" } else { "s" }), false);
         }
+    }
+
+    fn scan_window(&mut self, ctx: &egui::Context) {
+        use crate::scan_window::Outcome;
+        let Some(w) = self.scan.as_mut().filter(|_| self.scan_open) else { return };
+        match w.show(ctx, &self.eng) {
+            Outcome::Nothing => {}
+            Outcome::Close => self.scan_open = false,
+            Outcome::Add(pages, dpi) => {
+                self.scan_open = false;
+                self.toast("Adding your scan…", false);
+                let (tx, eng) = (self.tx.clone(), self.eng.clone());
+                self.eng.rt.spawn(async move {
+                    let copy = pages.clone();
+                    let made = tokio::task::spawn_blocking(move || crate::spreads::combine(copy.iter().map(|p| (**p).clone()).collect(), Some(dpi)))
+                    .await;
+                    let name = chrono::Local::now().format("Scan %Y-%m-%d %H.%M.%S").to_string();
+                    let res = match made {
+                        Ok(Ok(pdf)) => eng.add_spread(&name, &pdf).await.map(|_| ()),
+                        Ok(Err(e)) => Err(e),
+                        Err(e) => Err(e.into()),
+                    };
+                    let _ = tx.send(match res {
+                        Ok(()) => Msg::Toast("Added to the queue".into(), false),
+                        // The pages go back in the window, to try again.
+                        Err(e) => Msg::Answer(Box::new(move |app, _| {
+                            app.toast(format!("Couldn't add the scan: {e}"), true);
+                            if let Some(w) = &mut app.scan {
+                                w.put_back(pages, dpi);
+                                app.scan_open = true;
+                            }
+                        })),
+                    });
+                    eng.changed();
+                });
+            }
+        }
+    }
+
+    fn several_window(&mut self, ctx: &egui::Context, s: crate::engine::Several) {
+        if self.several_pick.0 != s.id || self.several_pick.1.len() != s.recipes.len() {
+            self.several_pick = (s.id, vec![true; s.recipes.len()]);
+        }
+        let mut choice = 0;
+        let picks = &mut self.several_pick.1;
+        modal(ctx, "More than one recipe", |ui| {
+            ui.label(RichText::new(format!("There are {} recipes here. What would you like to do?", s.recipes.len())).font(bold(14.5)));
+            ui.add_space(6.0);
+            for (d, on) in s.recipes.iter().zip(picks.iter_mut()) {
+                ui.checkbox(on, &d.title);
+            }
+            ui.add_space(8.0);
+            let n = picks.iter().filter(|p| **p).count();
+            ui.horizontal(|ui| {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    let label = if n == 1 { "Keep Only That One".to_string() } else { format!("Make {n} Recipes") };
+                    if ui.add_enabled(n > 0, egui::Button::new(RichText::new(label).color(Color32::WHITE)).fill(BROWN)).clicked() {
+                        choice = 1;
+                    }
+                    if ui.button("Keep Together as One").clicked() {
+                        choice = 2;
+                    }
+                });
+            });
+        });
+        if choice == 0 && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            choice = 2;
+        }
+        if choice == 0 {
+            return;
+        }
+        self.eng.several.lock().unwrap().retain(|x| x.id != s.id);
+        if choice == 1 {
+            let chosen: Vec<usize> = (0..s.recipes.len()).filter(|i| self.several_pick.1[*i]).collect();
+            let eng = self.eng.clone();
+            if let Err(e) = self.block(async move { eng.separate(&s, &chosen).await }) {
+                self.toast(e.to_string(), true);
+            }
+        }
+        self.several_pick = (0, vec![]);
     }
 
     fn add_url(&mut self, url: String) {
@@ -1039,6 +1146,7 @@ impl App {
                 Incoming::File(p) => eng.add_file(p).await,
                 Incoming::Url(u) => eng.add_url(u).await,
                 Incoming::Text(t) => eng.add_text(t).await,
+                Incoming::Spread { name, pdf } => eng.add_spread(name, pdf).await,
                 Incoming::Recipe(r) => eng.add_recipe(r).await,
             }
         });
@@ -1180,6 +1288,14 @@ impl App {
                     .pick_files()
             };
             ask(&self.tx, ui.ctx(), dialog, |app, _, files| app.add_paths(files));
+            ui.close_menu();
+        }
+        if self.eng.cfg().scan_menu && ui.button("Scan…").on_hover_text("Scan a recipe on a network scanner").clicked() {
+            match &mut self.scan {
+                Some(s) => s.reopened(&self.eng),
+                None => self.scan = Some(crate::scan_window::ScanWindow::new(&self.eng)),
+            }
+            self.scan_open = true;
             ui.close_menu();
         }
         let url = ui
@@ -3031,6 +3147,7 @@ impl App {
                 Incoming::File(p) => format!("\u{201c}{}\u{201d}", p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
                 Incoming::Url(u) => format!("This page ({})", domain_of(u)),
                 Incoming::Text(_) => "The pasted recipe".to_string(),
+                Incoming::Spread { name, .. } => format!("\u{201c}{name}\u{201d}"),
                 Incoming::Recipe(r) => format!("\u{201c}{}\u{201d}", r.meta.title),
             };
             let more = self.dupes.len() - 1;
@@ -3075,6 +3192,14 @@ impl App {
                 3 => self.dupes.clear(),
                 _ => {}
             }
+        }
+
+        // One document, several recipes. Not while something is being typed or
+        // another question is up; it can wait.
+        let busy = self.editing.is_some() || self.new_recipe.is_some() || !self.dupes.is_empty() || self.drop_choice.is_some();
+        let several = if busy { None } else { self.eng.several.lock().unwrap().first().cloned() };
+        if let Some(s) = several {
+            self.several_window(ctx, s);
         }
 
         if self.bin.is_some() {
@@ -3531,6 +3656,21 @@ impl App {
 
                     ui.add_space(10.0);
                     ui.separator();
+                    // ---- Scanning ----
+                    ui.label(RichText::new("Scanning").font(bold(16.0)).color(BROWN));
+                    let mut on = cfg.scan_menu;
+                    if text_checkbox(ui, &mut on, "Add scan option to Actions")
+                        .on_hover_text("Scans straight from a network scanner. It won't work with all scanners.")
+                        .changed()
+                    {
+                        if let Err(e) = self.eng.set_scan(|c| c.scan_menu = on) {
+                            eprintln!("couldn't save settings: {e}");
+                        }
+                        self.scan_open &= on;
+                    }
+
+                    ui.add_space(10.0);
+                    ui.separator();
                     // ---- Database ----
                     ui.label(RichText::new("Recipe database").font(bold(16.0)).color(BROWN));
                     ui.label(RichText::new(format!("Now using: {} ({})", self.eng.db.kind.name(), mask_password(&cfg.database_url))).size(12.5).color(MUTED));
@@ -3939,6 +4079,7 @@ impl eframe::App for App {
             }
         });
 
+        self.scan_window(ctx);
         self.dialogs(ctx);
         self.lightbox_view(ctx);
         self.crop_view(ctx);

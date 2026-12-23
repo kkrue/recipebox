@@ -32,6 +32,15 @@ cp "build/windows/Recipe Box.exe" "$OUT/Recipe-Box-windows.exe"
 cp "build/windows/Recipe Box Setup $VERSION.exe" "$OUT/Recipe-Box-Setup-$VERSION.exe"
 (cd "$OUT" && shasum -a 256 Recipe-Box-mac.zip Recipe-Box-windows.exe "Recipe-Box-Setup-$VERSION.exe" > checksums.txt)
 
-gh release create "$TAG" --repo "$REPO" --title "Recipe Box $VERSION" --notes "${NOTES:-Recipe Box $VERSION}" \
+# Goes above the notes, since the list of files doesn't explain itself.
+WHICH="**Which file do I need?**
+- **Windows:** \`Recipe-Box-Setup-$VERSION.exe\`, the installer.
+- **Mac** (Apple chips): \`Recipe-Box-mac.zip\`. Unzip it and drag Recipe Box into Applications.
+
+You can ignore the others. \`Recipe-Box-windows.exe\` is the program without its installer, and \`checksums.txt\` is for checking downloads. Recipe Box uses them to update itself."
+
+gh release create "$TAG" --repo "$REPO" --title "Recipe Box $VERSION" --notes "$WHICH
+
+${NOTES:-Recipe Box $VERSION}" \
     "$OUT/Recipe-Box-mac.zip" "$OUT/Recipe-Box-windows.exe" "$OUT/Recipe-Box-Setup-$VERSION.exe" "$OUT/checksums.txt"
 echo "Released $TAG. Copies of Recipe Box will offer it the next time they start."

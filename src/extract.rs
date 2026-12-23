@@ -403,59 +403,88 @@ pub fn tidy(s: &str) -> String {
 /// transparency masks.
 pub fn pdf_photos(bytes: &[u8]) -> Vec<(u32, u32, Vec<u8>)> {
     let Ok(doc) = lopdf::Document::load_mem(bytes) else { return vec![] };
-    let mut out = vec![];
-    for obj in doc.objects.values() {
-        let lopdf::Object::Stream(st) = obj else { continue };
-        let d = &st.dict;
-        if d.get(b"Subtype").and_then(|o| o.as_name_str()).ok() != Some("Image") {
-            continue;
-        }
-        let (Ok(w), Ok(h)) = (d.get(b"Width").and_then(|o| o.as_i64()), d.get(b"Height").and_then(|o| o.as_i64())) else { continue };
-        if w < 300 || h < 200 || w * h < 120_000 {
-            continue;
-        }
-        let filter = d.get(b"Filter").ok().and_then(|f| match f {
-            lopdf::Object::Name(n) => Some(String::from_utf8_lossy(n).to_string()),
-            lopdf::Object::Array(a) if a.len() == 1 => a[0].as_name_str().ok().map(String::from),
-            _ => None,
-        });
-        let space = d.get(b"ColorSpace").and_then(|o| o.as_name_str()).unwrap_or("");
-        let bpc = d.get(b"BitsPerComponent").and_then(|o| o.as_i64()).unwrap_or(8);
-        let encoded = match filter.as_deref() {
-            // Already a JPEG file inside the PDF.
-            Some("DCTDecode") => Some(st.content.clone()),
-            Some("FlateDecode") | None if bpc == 8 => {
-                let raw = if filter.is_some() {
-                    let mut v = Vec::new();
-                    if flate2::read::ZlibDecoder::new(&st.content[..]).read_to_end(&mut v).is_err() {
-                        continue;
-                    }
-                    v
-                } else {
-                    st.content.clone()
-                };
-                let img = match space {
-                    "DeviceRGB" if raw.len() as i64 >= w * h * 3 => {
-                        image25::RgbImage::from_raw(w as u32, h as u32, raw[..(w * h * 3) as usize].to_vec()).map(image25::DynamicImage::ImageRgb8)
-                    }
-                    "DeviceGray" if raw.len() as i64 >= w * h => {
-                        image25::GrayImage::from_raw(w as u32, h as u32, raw[..(w * h) as usize].to_vec()).map(image25::DynamicImage::ImageLuma8)
-                    }
-                    _ => None,
-                };
-                img.and_then(|i| {
-                    let mut buf = std::io::Cursor::new(Vec::new());
-                    i.write_to(&mut buf, image25::ImageFormat::Png).ok().map(|_| buf.into_inner())
-                })
-            }
-            _ => None,
-        };
-        if let Some(e) = encoded {
-            out.push((w as u32, h as u32, e));
-        }
-    }
+    let mut out: Vec<_> = doc.objects.values().filter_map(pdf_picture).collect();
     out.sort_by_key(|(w, h, _)| std::cmp::Reverse(w * h));
     out
+}
+
+/// The pages of a scanned PDF, in order: the biggest picture on each.
+pub fn pdf_scans(bytes: &[u8]) -> Vec<Vec<u8>> {
+    let Ok(doc) = lopdf::Document::load_mem(bytes) else { return vec![] };
+    let follow = |o: &lopdf::Object| match o {
+        lopdf::Object::Reference(id) => doc.get_object(*id).ok().cloned(),
+        o => Some(o.clone()),
+    };
+    let dict = |d: &lopdf::Dictionary, key: &[u8]| d.get(key).ok().and_then(follow).and_then(|o| o.as_dict().ok().cloned());
+    let mut out = vec![];
+    for id in doc.get_pages().values() {
+        // Resources may be on the page or on something above it.
+        let mut at = doc.get_object(*id).ok().and_then(|o| o.as_dict().ok().cloned());
+        let mut found = None;
+        for _ in 0..8 {
+            let Some(d) = at else { break };
+            found = dict(&d, b"Resources");
+            if found.is_some() {
+                break;
+            }
+            at = dict(&d, b"Parent");
+        }
+        let Some(pictures) = found.and_then(|r| dict(&r, b"XObject")) else { continue };
+        let biggest = pictures.iter().filter_map(|(_, o)| follow(o)).filter_map(|o| pdf_picture(&o)).max_by_key(|(w, h, _)| w * h);
+        if let Some((w, h, img)) = biggest {
+            if w >= 800 || h >= 800 {
+                out.push(img);
+            }
+        }
+    }
+    out
+}
+
+/// A picture in a PDF, if it's a real one and in a form we can read.
+fn pdf_picture(obj: &lopdf::Object) -> Option<(u32, u32, Vec<u8>)> {
+    let lopdf::Object::Stream(st) = obj else { return None };
+    let d = &st.dict;
+    if d.get(b"Subtype").and_then(|o| o.as_name_str()).ok() != Some("Image") {
+        return None;
+    }
+    let (w, h) = (d.get(b"Width").and_then(|o| o.as_i64()).ok()?, d.get(b"Height").and_then(|o| o.as_i64()).ok()?);
+    if w < 300 || h < 200 || w * h < 120_000 {
+        return None;
+    }
+    let filter = d.get(b"Filter").ok().and_then(|f| match f {
+        lopdf::Object::Name(n) => Some(String::from_utf8_lossy(n).to_string()),
+        lopdf::Object::Array(a) if a.len() == 1 => a[0].as_name_str().ok().map(String::from),
+        _ => None,
+    });
+    let space = d.get(b"ColorSpace").and_then(|o| o.as_name_str()).unwrap_or("");
+    let bpc = d.get(b"BitsPerComponent").and_then(|o| o.as_i64()).unwrap_or(8);
+    let encoded = match filter.as_deref() {
+        // Already a JPEG file inside the PDF.
+        Some("DCTDecode") => st.content.clone(),
+        Some("FlateDecode") | None if bpc == 8 => {
+            let raw = if filter.is_some() {
+                let mut v = Vec::new();
+                flate2::read::ZlibDecoder::new(&st.content[..]).read_to_end(&mut v).ok()?;
+                v
+            } else {
+                st.content.clone()
+            };
+            let img = match space {
+                "DeviceRGB" if raw.len() as i64 >= w * h * 3 => {
+                    image25::RgbImage::from_raw(w as u32, h as u32, raw[..(w * h * 3) as usize].to_vec()).map(image25::DynamicImage::ImageRgb8)
+                }
+                "DeviceGray" if raw.len() as i64 >= w * h => {
+                    image25::GrayImage::from_raw(w as u32, h as u32, raw[..(w * h) as usize].to_vec()).map(image25::DynamicImage::ImageLuma8)
+                }
+                _ => None,
+            }?;
+            let mut buf = std::io::Cursor::new(Vec::new());
+            img.write_to(&mut buf, image25::ImageFormat::Png).ok()?;
+            buf.into_inner()
+        }
+        _ => return None,
+    };
+    Some((w as u32, h as u32, encoded))
 }
 
 /// A PDF printed from a web browser carries the browser's header and footer

@@ -229,6 +229,11 @@ pub fn text_band(page: &image::DynamicImage, r: Region, others: &[Region], above
 /// Which step a bit of text read off the page starts. Compares its first
 /// words with the start of each step; None if nothing matches well.
 pub fn step_for_text(text: &str, steps: &[String]) -> Option<usize> {
+    step_match(text, steps).map(|m| m.0)
+}
+
+/// The same, with how well it matched (0.6 to 1).
+pub fn step_match(text: &str, steps: &[String]) -> Option<(usize, f32)> {
     let words = |t: &str| -> Vec<String> {
         t.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| w.len() > 1 && !w.chars().all(|c| c.is_ascii_digit())).map(String::from).collect()
     };
@@ -245,7 +250,7 @@ pub fn step_for_text(text: &str, steps: &[String]) -> Option<usize> {
             best = (hit, Some(i));
         }
     }
-    if best.0 >= 0.6 { best.1 } else { None }
+    best.1.filter(|_| best.0 >= 0.6).map(|i| (i, best.0))
 }
 
 #[cfg(test)]

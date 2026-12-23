@@ -10,6 +10,9 @@ The guiding rule: **the app does it, and you fix it if you have to.** It makes i
 
 - **Reads almost anything:** Word (.doc, including Word 6/95, and .docx), PDF, RTF, OpenDocument, HTML, plain text, web pages (schema.org recipe data where the site has it), and photos or scans (JPEG, PNG, WebP). PDFs printed from a browser keep their photo, and their web address becomes the source.
 - **One standard card:** title, one-line description, facts bar (oven, time, servings), grouped ingredients, numbered steps, notes, category and cuisine.
+- **Open cookbooks:** lay the open book on the scanner, scan it, turn the book around, scan it again, and drop both files in together. Recipe Box sees they're the same spread and makes two flat pages of them, without the shadow at the fold or the lamp's glare. One scan works too. Other scans and photos are left as they are.
+- **Scanning:** scan straight from a network scanner that speaks eSCL (AirScan). Not every scanner does, so it's off until you turn it on in Settings.
+- **Several recipes in one document:** when a file, page or scan holds more than one, Recipe Box asks whether to make separate recipes, keep only some, or leave them together. Re-run AI asks again if you change your mind.
 - **Step-by-step photos:** on a scanned cookbook page, the photos are found and cut out without AI, then matched to their steps by reading the text printed beside each one. They appear under their steps on screen and in the PDF.
 - **Instant, queued processing:** adding returns at once; a background worker reads recipes one at a time, and the queue survives restarts.
 - **Choice of AI:** a local model through [Ollama](https://ollama.com) or any OpenAI-compatible local server (LM Studio, llama.cpp, mlx-lm), free and private; or Google Gemini, Anthropic Claude or OpenAI ChatGPT (online, a fraction of a cent per recipe). Without any AI, a built-in parser still brings recipes in, ready for **Re-run AI** later.
@@ -131,6 +134,8 @@ src/extract.rs   reading documents: PDF, Word (all eras), RTF, ODT, HTML, images
 src/web.rs       fetching web pages and their schema.org recipe data
 src/ai.rs        Ollama, the shared prompt and recipe format, and the no-AI parser
 src/cloud.rs     Google Gemini, Anthropic Claude, OpenAI ChatGPT and local OpenAI-style servers
+src/scanner.rs   scanning over eSCL (AirScan); scan_window.rs is its window
+src/spreads.rs   pairing and flattening scans of an open book (uses FlatterScan)
 src/photos.rs    finding and cutting out the photos on a scanned page
 src/units.rs     ingredient parsing, unit conversion, shopping-list totals
 src/pdf.rs       PDF export

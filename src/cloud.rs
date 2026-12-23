@@ -155,35 +155,45 @@ impl Cloud {
     /// Raw text -> standard recipe card.
     pub async fn structure(&self, model: &str, text: &str, file_name: &str) -> Result<Draft> {
         let prompt = format!("File name: {file_name}\n\nRecipe document:\n\n{text}");
-        let reply = match self.provider {
+        ai::draft_from_reply(&self.ask(model, SYSTEM, &prompt, ai::schema()).await?, text, file_name)
+    }
+
+    /// The titles of the recipes in a document.
+    pub async fn list(&self, model: &str, text: &str) -> Result<Vec<String>> {
+        let reply = self.ask(model, ai::LIST, &format!("Document:\n\n{text}"), ai::list_schema()).await?;
+        Ok(ai::titles_from_reply(&reply))
+    }
+
+    /// One question with a JSON answer.
+    async fn ask(&self, model: &str, system: &str, prompt: &str, schema: Value) -> Result<String> {
+        match self.provider {
             Provider::Gemini => {
                 let body = json!({
-                    "systemInstruction": {"parts": [{"text": SYSTEM}]},
+                    "systemInstruction": {"parts": [{"text": system}]},
                     "contents": [{"role": "user", "parts": [{"text": prompt}]}],
                     "generationConfig": {
                         "responseMimeType": "application/json",
-                        "responseJsonSchema": ai::schema(),
+                        "responseJsonSchema": schema,
                         "temperature": 0.2
                     }
                 });
-                self.gemini(model, body).await?
+                self.gemini(model, body).await
             }
             Provider::Local | Provider::OpenAI => {
-                let msgs = json!([{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]);
-                self.local_chat(model, msgs, Some(ai::schema())).await?
+                let msgs = json!([{"role": "system", "content": system}, {"role": "user", "content": prompt}]);
+                self.local_chat(model, msgs, Some(schema)).await
             }
             Provider::Claude => {
                 let body = json!({
                     "model": model,
                     "max_tokens": 8192,
-                    "system": SYSTEM,
+                    "system": system,
                     "messages": [{"role": "user", "content": prompt}],
-                    "output_config": {"format": {"type": "json_schema", "schema": ai::schema()}}
+                    "output_config": {"format": {"type": "json_schema", "schema": schema}}
                 });
-                self.claude_message(body).await?
+                self.claude_message(body).await
             }
-        };
-        ai::draft_from_reply(&reply, text, file_name)
+        }
     }
 
     /// Read the text off a photo or scan (JPEG bytes).

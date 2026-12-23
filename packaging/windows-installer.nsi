@@ -36,7 +36,10 @@ BrandingText "${APP} ${VERSION}"
 
 !define MUI_ICON "icon.ico"
 !define MUI_UNICON "icon.ico"
-!define MUI_FINISHPAGE_RUN "$INSTDIR\Recipe Box.exe"
+; Started through File Explorer, so it doesn't run as administrator: Windows
+; blocks dropping files on a program that does.
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION OpenApp
 !define MUI_FINISHPAGE_RUN_TEXT "Open Recipe Box now"
 !insertmacro MUI_PAGE_WELCOME
 !define MULTIUSER_INSTALLMODEPAGE_TEXT_TOP "Who should be able to use Recipe Box on this computer? Everyone keeps their own recipes."
@@ -48,6 +51,10 @@ BrandingText "${APP} ${VERSION}"
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
+
+Function OpenApp
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\Recipe Box.exe"'
+FunctionEnd
 
 Function .onInit
   SetRegView 64

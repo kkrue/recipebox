@@ -2,7 +2,7 @@
 
 Recipe Box keeps your recipes in one tidy, searchable place without making you type them in. Drop in a Word file, a PDF, a web address, a photo of a recipe card or a scanned cookbook page, and it turns each one into the same clean recipe card: a title, a short description, a facts bar (oven, time, servings), the ingredients, numbered steps and notes.
 
-The idea is simple: **Recipe Box does the work, and you fix what it gets wrong.** It makes its best guess at everything (the title, the category, which photo goes with which step) and never stops to ask. When a guess is off, one or two clicks put it right.
+The idea is simple: **Recipe Box does the work, and you fix what it gets wrong.** It makes its best guess at everything (the title, the category, which photo goes with which step) and hardly ever stops to ask. When a guess is off, one or two clicks put it right.
 
 ## Adding recipes
 
@@ -10,6 +10,8 @@ Drop things on the window, or use the **Actions** menu at the top:
 
 - **Drop files** anywhere on the window. Word (.doc and .docx), PDF, RTF, plain text, web pages saved as HTML, OpenDocument, and photos (JPEG, PNG, WebP) all work. Drop as many as you like at once.
 - **Add Files…** opens a file picker, for the same kinds of files.
+- **Scan…** scans a recipe straight from a scanner on your network. It's off to begin with, because it doesn't work with every scanner. See "Scanning" below.
+
 - **Add URL** adds the recipe at the web address you've copied, with its photo. Copy the address in your browser first; until there's one on the clipboard, **Add URL** is grayed out. You can also just press Command-V (Ctrl-V on Windows) anywhere in the window. (Right-clicking any text box in Recipe Box gives Cut, Copy, Paste and Select All.)
 - **Paste Recipe…** opens a box where you can paste recipe text copied from anywhere: an email, a web page, a document.
 - **New Recipe** is for typing one in yourself (see below).
@@ -36,6 +38,36 @@ Adding is instant. Each new recipe shows **Processing…** while it's being read
 
 **Sites that won't let Recipe Box in.** Some recipe sites only allow web browsers and turn Recipe Box away (the recipe then shows **Failed** with a "403" message). For those, open the page in your browser, find the site's **Print** button (nearly every recipe site has one, and it gives a clean page without the ads), then either save it as a PDF and drop that in, or copy the text and use **Paste Recipe…**. A PDF printed from a browser keeps the dish's photo, and Recipe Box reads the web address from its footer and uses it as the source.
 
+## Scanning
+
+You can always scan with your scanner's own software and drop the files into Recipe Box. **Scan…** saves you that step, if your scanner is one it can talk to. To try it, check **Add scan option to Actions** in Settings, then choose **Actions → Scan…**.
+
+1. Put the page face down on the glass and click **Scan**. The page appears in the window, already turned the right way up.
+2. Scan any other pages of the same recipe. For an open book, scan it, turn the book around on the glass, and scan it again.
+3. Click **Add Recipe**. Everything in the window goes in together.
+
+**Turn**, **Redo** and **×** fix a page that came out wrong. Closing the window keeps the pages until you quit Recipe Box.
+
+### Will my scanner work?
+
+Scanners don't all speak the same language. Many only understand their maker's own software, and no other program can use them without it. Recipe Box uses a shared language called **eSCL**, which Apple calls **AirScan**. It needs no driver or extra software, but the scanner has to know it.
+
+- **Likely to work:** printer-scanners from about the last ten years that connect by Wi-Fi or network cable. **AirScan**, **eSCL** or **Mopria** scanning in the specifications is a good sign. **AirPrint** is a hint, but it only promises printing.
+- **Won't work:** scanners connected only by a USB cable, and most older models, even good ones. They're not broken, and there's no setting that fixes it.
+- **Only the glass is used.** Pages in an automatic feeder on top aren't scanned.
+
+The quickest way to find out is to turn it on and choose **Scan…**. If your scanner's name appears, it should work. Trying does no harm.
+
+### If your scanner isn't found
+
+- Make sure it's switched on and awake, then click **Look Again**. Some take a minute to wake up.
+- It has to be on the same network as this computer. A guest Wi-Fi network usually doesn't count, and a VPN can get in the way.
+- On a Mac, Recipe Box needs permission to use the local network: **System Settings → Privacy & Security → Local Network**.
+- On Windows, the firewall may ask about Recipe Box the first time. Allow it on private networks.
+- Type the scanner's address in the window. It looks like **192.168.0.52**, and is usually in the network menu on the scanner's own screen.
+
+If it still isn't found, it probably doesn't speak eSCL. Scan with its own software, save as JPEG, PNG or PDF, and drop the files in. You get the same recipe either way, and scans of an open book are still flattened if you drop both in together as pictures (JPEG or PNG, not PDF).
+
 ## What the AI does
 
 Recipe Box uses an AI model to read each recipe the way a person would. It:
@@ -43,6 +75,8 @@ Recipe Box uses an AI model to read each recipe the way a person would. It:
 - **Organizes the text** into the standard card: it finds the title, writes a one-line description, pulls out facts like oven temperature, time and servings, groups the ingredients ("For the sauce", "For the topping") and numbers the steps. It keeps the author's tips as notes, and it doesn't invent steps or amounts that aren't there.
 - **Files it** under a category (Breads, Main Dishes, Desserts…) and a cuisine (Italian, Greek, Mexican…), and adds search words.
 - **Reads photos and scans.** For a photo of a recipe card or a scanned cookbook page, it reads the printed or handwritten text.
+- **Flattens open cookbooks.** Scan the open book, turn the book around on the glass, and scan it again. Drop both scans in together (or use **Scan…**), and Recipe Box makes two flat pages of them, without the dark shadow at the fold or the lamp's glare. One scan works too, but shiny pages may keep some glare. Other scans and photos are left as they are.
+- **Spots several recipes.** If a document or page holds more than one, Recipe Box asks whether to make separate recipes, keep only the ones you check, or keep them together as one. **Re-run AI** asks again if you change your mind.
 - **Places step-by-step photos.** On a scanned cookbook page, Recipe Box finds the photos itself, cuts them out, and has the AI read the text printed beside each one, which tells it which step the photo belongs to. Each photo then appears under its step.
 
 **No AI? Recipes still go in.** Without an AI, Recipe Box uses a simpler built-in organizer. It works well on neatly laid-out recipes and roughly on messy ones, and those recipes carry a note saying so. Once an AI is set up, open the recipe and click **Re-run AI** to have it done properly. (Photos and scans need an AI to be read at all.)
@@ -160,6 +194,7 @@ Once the server is ready, connect Recipe Box under **Settings → Recipe databas
 
 - **AI:** described above.
 - **Measurements:** the default units for recipes you haven't set (As written, Metric or US).
+- **Scanning:** **Add scan option to Actions** puts **Scan…** in the Actions menu. It's off to begin with because it doesn't work with all scanners; see "Scanning".
 - **Recipe database:** where recipes are kept. The standard choice is a file on this computer. Recipe Box can also use a PostgreSQL or MySQL server, so other computers can share the same recipes, and so the optional web viewer can show them (the viewer needs PostgreSQL). Choose the server type and fill in its details. The eye button shows the password as you type. **Test Connection** checks the server. Tick **Copy my recipes to it** to bring your recipes along, then **Switch to This Database** moves over and restarts Recipe Box. The server password is kept in the system password store, like API keys.
 
   **If you use a database server, you're largely on your own.** Setting it up, securing it, backing it up and fixing it are up to you. PostgreSQL is the one Recipe Box is used and tested with, and there's a setup script for it. MySQL and MariaDB should work, but they're not tested. If you don't need to share recipes between computers or use the web viewer, stay with the file on this computer: it looks after itself.

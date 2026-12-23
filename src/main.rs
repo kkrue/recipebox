@@ -19,7 +19,10 @@ mod pdf;
 mod photos;
 mod print;
 mod update;
+mod scan_window;
+mod scanner;
 mod secrets;
+mod spreads;
 mod startup;
 mod transfer;
 mod units;
@@ -71,6 +74,16 @@ fn main() {
     }
     if args.get(1).map(String::as_str) == Some("--check-keychain") {
         println!("{}", secrets::self_test());
+        return;
+    }
+    // Which scanners are on the network, and what they can do. Doesn't scan.
+    if args.get(1).map(String::as_str) == Some("--find-scanner") {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        match scanner::find() {
+            Ok(l) if l.is_empty() => println!("no scanner found"),
+            Ok(l) => l.iter().for_each(|s| println!("{} at {}: {:?}", s.name, s.url, rt.block_on(scanner::caps(&s.url)))),
+            Err(e) => println!("ERROR: {e:#}"),
+        }
         return;
     }
     if args.get(1).map(String::as_str) == Some("--extract") {
@@ -191,6 +204,46 @@ fn cli(args: &[String]) -> anyhow::Result<String> {
                 Ok(format!("exported {n} recipes"))
             }
             "--import" => Ok(eng.import_file(&arg(2)?).await?.summary()),
+            // recipebox --add FILE FILE...: import several as the window would (book scans
+            // are paired), separate any with several recipes, and report.
+            "--add" if args.len() > 3 => {
+                eng.refresh_ai_status().await;
+                eng.start_worker();
+                let paths = args[2..].iter().map(std::path::PathBuf::from).collect();
+                for item in tokio::task::spawn_blocking(move || spreads::sort(paths)).await? {
+                    match item {
+                        engine::Incoming::File(p) => { println!("file: {}", p.display()); eng.add_file(&p).await?; }
+                        engine::Incoming::Spread { name, pdf } => { println!("spread: {name}"); eng.add_spread(&name, &pdf).await?; }
+                        _ => {}
+                    }
+                }
+                loop {
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    if eng.db.queue_count().await? > 0 {
+                        continue;
+                    }
+                    let asks = std::mem::take(&mut *eng.several.lock().unwrap());
+                    if asks.is_empty() {
+                        break;
+                    }
+                    for s in asks {
+                        println!("several: {}", s.recipes.iter().map(|d| d.title.as_str()).collect::<Vec<_>>().join(" | "));
+                        let all: Vec<usize> = (0..s.recipes.len()).collect();
+                        eng.separate(&s, &all).await?;
+                    }
+                }
+                let mut out = String::new();
+                for id in eng.db.all_ids().await? {
+                    let Some(r) = eng.db.get(id).await? else { continue };
+                    out += &format!("\n== {} [{}] {} {}\n{}\n", r.draft.title, r.status, r.parsed_by, r.error, r.draft.ingredients);
+                    for (i, s) in ai::steps(&r.draft.instructions).iter().enumerate() {
+                        let n = r.photos.iter().filter(|p| p.step == i as i64 + 1).count();
+                        out += &format!("{}. {}{}\n", i + 1, s.chars().take(70).collect::<String>(), if n > 0 { format!("   <- {n} photo") } else { String::new() });
+                    }
+                    out += &format!("{} photo(s) not tied to a step, main photo: {}\n", r.photos.iter().filter(|p| p.step == 0).count(), r.photos.iter().any(|p| p.is_cover));
+                }
+                Ok(out)
+            }
             // recipebox --add FILE: import one file, wait for it, report (handy for testing).
             "--add" => {
                 eng.refresh_ai_status().await;

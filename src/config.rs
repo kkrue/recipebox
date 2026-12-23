@@ -46,6 +46,12 @@ pub struct Config {
     pub local_key_saved: bool,
     /// After "Not Now" on an update: don't ask again before this day (YYYY-MM-DD).
     pub update_later: String,
+    /// Show Scan… in Actions. Off unless asked for: not every scanner works.
+    pub scan_menu: bool,
+    /// A scanner's address, if it can't be found by itself.
+    pub scanner_address: String,
+    /// Scan A4 instead of letter paper.
+    pub scan_a4: bool,
 }
 
 /// The database address for a SQLite file. On Windows the path is written as
@@ -101,6 +107,9 @@ impl Default for Config {
             local_key_saved: false,
             claude_model: String::new(),
             update_later: String::new(),
+            scan_menu: false,
+            scanner_address: String::new(),
+            scan_a4: false,
         }
     }
 }

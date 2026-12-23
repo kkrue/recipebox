@@ -1,6 +1,6 @@
 [package]
 name = "recipebox"
-version = "0.3.0"
+version = "0.4.0"
 license = "MIT"
 edition = "2021"
 
@@ -21,6 +21,8 @@ image = { version = "0.23", default-features = false, features = ["jpeg", "png",
 ego-tree = "0.6"
 # Newer image library for photos (full-color WebP); 0.23 above is what genpdf needs.
 image25 = { package = "image", version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
+# Flattens scans of open cookbooks.
+flatterscan = { git = "https://github.com/kkrue/flatterscan", tag = "v0.1.1" }
 uuid = { version = "1", features = ["v4"] }
 chrono = { version = "0.4", features = ["serde"] }
 toml = "0.8"
@@ -43,6 +45,10 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSError", "NSObject", "NSSet", "NSString", "NSURL"] }
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSPasteboard", "NSPrintInfo", "NSPrintOperation", "block2"] }
 objc2-pdf-kit = { version = "0.3", default-features = false, features = ["std", "PDFDocument", "objc2-app-kit"] }
+
+# Finds scanners on the network. (A Mac has its own tool for it.)
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+mdns-sd = "0.13"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

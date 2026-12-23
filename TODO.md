@@ -7,7 +7,7 @@ Changes waiting for the next release; they get bundled together.
 
 ## Fixed, for the next release
 
-(Nothing yet. 0.3.0 released 2026-12-18.)
+(Nothing yet.)
 
 ## Someday (big; not part of "do the to-do items")
 
