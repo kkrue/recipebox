@@ -13,7 +13,8 @@ use std::time::{Duration, Instant};
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Scanner {
     pub name: String,
-    /// Its eSCL address, e.g. http://BRW123.local:80/eSCL
+    /// Its eSCL address, e.g. http://BRW123.local:80/eSCL, or "wia:" and
+    /// Windows' id for one that's used through its Windows driver.
     pub url: String,
 }
 
@@ -134,6 +135,83 @@ fn parse_zone(text: &str) -> Vec<Scanner> {
     out
 }
 
+/// All the scanners there are: the one typed in or those on the network, and
+/// on Windows also the ones with a Windows driver.
+pub async fn all(typed: &str) -> Result<Vec<Scanner>> {
+    let typed = typed.trim().to_string();
+    let net = if typed.is_empty() {
+        tokio::task::spawn_blocking(find).await.map_err(|_| anyhow!("Couldn't look for scanners.")).and_then(|r| r)
+    } else {
+        Ok(vec![Scanner { name: typed.clone(), url: address(&typed) }])
+    };
+    #[cfg(windows)]
+    {
+        let own = tokio::task::spawn_blocking(crate::wia::find).await.ok().and_then(|r| r.ok()).unwrap_or_default();
+        if own.is_empty() {
+            return net;
+        }
+        let mut list = net.unwrap_or_default();
+        if !typed.is_empty() {
+            // Something at that address that isn't an eSCL scanner shouldn't hide the ones that work.
+            match caps(&list[0].url).await {
+                Ok(c) => list[0].name = c.name,
+                Err(_) => list.clear(),
+            }
+        }
+        // One that does both is used over the network, without the driver in between.
+        for (name, id) in own {
+            if !list.iter().any(|s| !s.url.starts_with(WIA) && crate::wia::same_model(&s.name, &name)) {
+                list.push(Scanner { name, url: format!("{WIA}{id}") });
+            }
+        }
+        Ok(list)
+    }
+    #[cfg(not(windows))]
+    net
+}
+
+/// Marks a scanner that's used through its Windows driver.
+#[cfg(windows)]
+const WIA: &str = "wia:";
+
+#[cfg(windows)]
+async fn wia_caps(id: String) -> Result<Caps> {
+    let ask = tokio::task::spawn_blocking(move || crate::wia::glass(&id));
+    let Ok(r) = tokio::time::timeout(Duration::from_secs(60), ask).await else { bail!("The scanner didn't answer. Is it on?") };
+    let g = r.map_err(|_| anyhow!("The scanner's Windows driver failed."))??;
+    Ok(Caps { name: String::new(), dpis: g.dpis, color: g.color, gray: g.gray, max_w: g.max_w, max_h: g.max_h })
+}
+
+#[cfg(windows)]
+async fn wia_page(id: String, c: &Caps, o: &Opts) -> Result<Vec<u8>> {
+    use image25::codecs::jpeg::{JpegEncoder, PixelDensity};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let (w, h) = if o.a4 { (2480, 3508) } else { (2550, 3300) };
+    let ask = crate::wia::Ask {
+        dpi: nearest(c, o.dpi),
+        color: (o.color && c.color) || !c.gray,
+        area: (0, 0, w.min(c.max_w), h.min(c.max_h)),
+    };
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let s2 = stop.clone();
+    let work = tokio::task::spawn_blocking(move || {
+        let Some((p, dpi)) = crate::wia::scan(&id, &ask, &s2)? else { bail!("The scan was stopped.") };
+        let mut out = vec![];
+        let mut e = JpegEncoder::new_with_quality(&mut out, 95);
+        e.set_pixel_density(PixelDensity::dpi(dpi.min(u16::MAX as u32) as u16));
+        let kind = if p.parts == 1 { image25::ExtendedColorType::L8 } else { image25::ExtendedColorType::Rgb8 };
+        e.encode(&p.data, p.w, p.h, kind)?;
+        Ok(out)
+    });
+    match tokio::time::timeout(Duration::from_secs(180), work).await {
+        Ok(r) => r.map_err(|_| anyhow!("The scanner's Windows driver failed."))?,
+        Err(_) => {
+            stop.store(true, Ordering::Relaxed);
+            bail!("The scanner stopped without sending the page.")
+        }
+    }
+}
+
 // ---------------------------------------------------------------- talking to it
 
 fn client(url: &str) -> Result<Client> {
@@ -194,6 +272,10 @@ fn parse_caps(xml: &str) -> Result<Caps> {
 }
 
 pub async fn caps(url: &str) -> Result<Caps> {
+    #[cfg(windows)]
+    if let Some(id) = url.strip_prefix(WIA) {
+        return wia_caps(id.to_string()).await;
+    }
     let r = client(url)?.get(format!("{url}/ScannerCapabilities")).send().await.map_err(unreachable)?;
     if !r.status().is_success() {
         bail!("There's something at {url}, but it doesn't answer as a scanner (it said {}).", r.status());
@@ -201,13 +283,17 @@ pub async fn caps(url: &str) -> Result<Caps> {
     parse_caps(&r.text().await.map_err(unreachable)?)
 }
 
+/// The nearest resolution it offers.
+fn nearest(c: &Caps, dpi: u32) -> u32 {
+    c.dpis.iter().copied().min_by_key(|d| d.abs_diff(dpi)).unwrap_or(300)
+}
+
 /// The scan request. Keep the order and the attributes: see the note at the top.
 fn settings_xml(c: &Caps, o: &Opts) -> String {
     let (w, h) = if o.a4 { (2480, 3508) } else { (2550, 3300) };
     let (w, h) = (w.min(c.max_w), h.min(c.max_h));
     let color = if (o.color && c.color) || !c.gray { "RGB24" } else { "Grayscale8" };
-    // The nearest resolution it offers.
-    let dpi = c.dpis.iter().copied().min_by_key(|d| d.abs_diff(o.dpi)).unwrap_or(300);
+    let dpi = nearest(c, o.dpi);
     format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?><scan:ScanSettings xmlns:scan=\"http://schemas.hp.com/imaging/escl/2011/05/03\" xmlns:pwg=\"http://www.pwg.org/schemas/2010/12/sm\">\
 <pwg:Version>2.0</pwg:Version><scan:Intent>TextAndGraphic</scan:Intent>\
@@ -220,6 +306,10 @@ fn settings_xml(c: &Caps, o: &Opts) -> String {
 
 /// Scan what's on the glass. Returns a JPEG.
 pub async fn scan_page(url: &str, caps: &Caps, o: &Opts) -> Result<Vec<u8>> {
+    #[cfg(windows)]
+    if let Some(id) = url.strip_prefix(WIA) {
+        return wia_page(id.to_string(), caps, o).await;
+    }
     let cl = client(url)?;
     let r = cl
         .post(format!("{url}/ScanJobs"))

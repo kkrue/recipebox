@@ -1,6 +1,6 @@
 [package]
 name = "recipebox"
-version = "0.4.0"
+version = "0.5.0"
 license = "MIT"
 edition = "2021"
 
@@ -52,6 +52,9 @@ mdns-sd = "0.13"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+# Scanning through a scanner's Windows driver.
+windows = { version = "0.58", features = ["implement", "Win32_Devices_ImageAcquisition", "Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Variant"] }
+windows-core = "0.58"
 
 [build-dependencies]
 winresource = "0.1"

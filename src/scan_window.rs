@@ -103,15 +103,10 @@ impl ScanWindow {
         self.caps = None;
         let (e, inbox, typed) = (eng.clone(), self.inbox.clone(), self.address.trim().to_string());
         eng.rt.spawn(async move {
-            let list = if typed.is_empty() {
-                tokio::task::spawn_blocking(scanner::find).await.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| format!("{e:#}")))
-            } else {
-                Ok(vec![Scanner { name: typed.clone(), url: scanner::address(&typed) }])
-            };
-            let m = match list {
+            let m = match scanner::all(&typed).await {
                 Ok(l) if l.is_empty() => Msg::Failed("No scanner found that Recipe Box can use. You can still scan with its own software and drop the files in.".into()),
                 Ok(l) => Msg::Found(l),
-                Err(x) => Msg::Failed(x),
+                Err(x) => Msg::Failed(format!("{x:#}")),
             };
             Self::send(&e, &inbox, m);
         });
@@ -194,7 +189,7 @@ impl ScanWindow {
                     ui.label("Looking for the scanner…");
                 }
                 (Some(c), _) if self.list.len() < 2 => {
-                    ui.label(&c.name);
+                    ui.label(if c.name.is_empty() { &self.list[self.pick].name } else { &c.name });
                 }
                 _ if self.list.len() > 1 => {
                     egui::ComboBox::from_id_salt("scanner").selected_text(&self.list[self.pick].name).width(300.0).show_ui(ui, |ui| {

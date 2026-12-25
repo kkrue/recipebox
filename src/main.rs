@@ -27,6 +27,8 @@ mod startup;
 mod transfer;
 mod units;
 mod web;
+#[cfg(any(windows, test))]
+mod wia;
 
 use eframe::egui;
 use std::fs::File;
@@ -79,7 +81,7 @@ fn main() {
     // Which scanners are on the network, and what they can do. Doesn't scan.
     if args.get(1).map(String::as_str) == Some("--find-scanner") {
         let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-        match scanner::find() {
+        match rt.block_on(scanner::all("")) {
             Ok(l) if l.is_empty() => println!("no scanner found"),
             Ok(l) => l.iter().for_each(|s| println!("{} at {}: {:?}", s.name, s.url, rt.block_on(scanner::caps(&s.url)))),
             Err(e) => println!("ERROR: {e:#}"),

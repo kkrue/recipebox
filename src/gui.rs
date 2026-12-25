@@ -1290,7 +1290,7 @@ impl App {
             ask(&self.tx, ui.ctx(), dialog, |app, _, files| app.add_paths(files));
             ui.close_menu();
         }
-        if self.eng.cfg().scan_menu && ui.button("Scan…").on_hover_text("Scan a recipe on a network scanner").clicked() {
+        if self.eng.cfg().scan_menu && ui.button("Scan…").on_hover_text("Scan a recipe on your scanner").clicked() {
             match &mut self.scan {
                 Some(s) => s.reopened(&self.eng),
                 None => self.scan = Some(crate::scan_window::ScanWindow::new(&self.eng)),
@@ -3660,7 +3660,7 @@ impl App {
                     ui.label(RichText::new("Scanning").font(bold(16.0)).color(BROWN));
                     let mut on = cfg.scan_menu;
                     if text_checkbox(ui, &mut on, "Add scan option to Actions")
-                        .on_hover_text("Scans straight from a network scanner. It won't work with all scanners.")
+                        .on_hover_text(if cfg!(windows) { "Scans straight from your scanner: one on the network, or one Windows has a driver for. It won't work with all scanners." } else { "Scans straight from a network scanner. It won't work with all scanners." })
                         .changed()
                     {
                         if let Err(e) = self.eng.set_scan(|c| c.scan_menu = on) {

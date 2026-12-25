@@ -10,7 +10,7 @@ Drop things on the window, or use the **Actions** menu at the top:
 
 - **Drop files** anywhere on the window. Word (.doc and .docx), PDF, RTF, plain text, web pages saved as HTML, OpenDocument, and photos (JPEG, PNG, WebP) all work. Drop as many as you like at once.
 - **Add Files…** opens a file picker, for the same kinds of files.
-- **Scan…** scans a recipe straight from a scanner on your network. It's off to begin with, because it doesn't work with every scanner. See "Scanning" below.
+- **Scan…** scans a recipe straight from your scanner. It's off to begin with, because it doesn't work with every scanner. See "Scanning" below.
 
 - **Add URL** adds the recipe at the web address you've copied, with its photo. Copy the address in your browser first; until there's one on the clipboard, **Add URL** is grayed out. You can also just press Command-V (Ctrl-V on Windows) anywhere in the window. (Right-clicking any text box in Recipe Box gives Cut, Copy, Paste and Select All.)
 - **Paste Recipe…** opens a box where you can paste recipe text copied from anywhere: an email, a web page, a document.
@@ -52,8 +52,10 @@ You can always scan with your scanner's own software and drop the files into Rec
 
 Scanners don't all speak the same language. Many only understand their maker's own software, and no other program can use them without it. Recipe Box uses a shared language called **eSCL**, which Apple calls **AirScan**. It needs no driver or extra software, but the scanner has to know it.
 
+**On Windows** there's a second way in. Recipe Box can also use any scanner that Windows itself can scan with, through the maker's driver. That includes older models and ones connected by USB cable. To check yours, open **Windows Fax and Scan** and click **New Scan**: if your scanner is there, it should work here too. If it isn't, install the driver from the maker's website first.
+
 - **Likely to work:** printer-scanners from about the last ten years that connect by Wi-Fi or network cable. **AirScan**, **eSCL** or **Mopria** scanning in the specifications is a good sign. **AirPrint** is a hint, but it only promises printing.
-- **Won't work:** scanners connected only by a USB cable, and most older models, even good ones. They're not broken, and there's no setting that fixes it.
+- **Won't work on a Mac:** scanners connected only by a USB cable, and most older models, even good ones. They're not broken, and there's no setting that fixes it. On Windows they often work, through their driver (see above).
 - **Only the glass is used.** Pages in an automatic feeder on top aren't scanned.
 
 The quickest way to find out is to turn it on and choose **Scan…**. If your scanner's name appears, it should work. Trying does no harm.
@@ -66,7 +68,7 @@ The quickest way to find out is to turn it on and choose **Scan…**. If your sc
 - On Windows, the firewall may ask about Recipe Box the first time. Allow it on private networks.
 - Type the scanner's address in the window. It looks like **192.168.0.52**, and is usually in the network menu on the scanner's own screen.
 
-If it still isn't found, it probably doesn't speak eSCL. Scan with its own software, save as JPEG, PNG or PDF, and drop the files in. You get the same recipe either way, and scans of an open book are still flattened if you drop both in together as pictures (JPEG or PNG, not PDF).
+If it still isn't found, it probably doesn't speak eSCL (and on Windows, has no driver installed). Scan with its own software, save as JPEG, PNG or PDF, and drop the files in. You get the same recipe either way, and scans of an open book are still flattened if you drop both in together as pictures (JPEG or PNG, not PDF).
 
 ## What the AI does
 
